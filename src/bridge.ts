@@ -1,0 +1,367 @@
+import { parse } from "@foxglove/rosmsg";
+import { MessageReader, MessageWriter } from "@foxglove/rosmsg2-serialization";
+import {
+  BinaryOpcode,
+  FetchAssetStatus,
+  FoxgloveClient,
+  type Channel,
+  type FetchAssetResponse,
+  type IWebSocket,
+  type Parameter,
+  type ParameterValues,
+  type ServerInfo,
+  type Service,
+  type ServiceCallResponse,
+} from "@foxglove/ws-protocol";
+
+export const PROTOCOLS = ["foxglove.sdk.v1", FoxgloveClient.SUPPORTED_SUBPROTOCOL];
+export const CAPABILITIES = ["parameters", "services", "assets", "connectionGraph"] as const;
+export const LIST_PARAMETERS = "rcl_interfaces/srv/ListParameters";
+const GET_PARAMETERS = "rcl_interfaces/srv/GetParameters";
+
+type Reply = ParameterValues | ServiceCallResponse | FetchAssetResponse;
+type Pending = {
+  op: Reply["op"];
+  serviceId?: number;
+  complete: (result: Reply | Error) => void;
+};
+type Session = {
+  socket: IWebSocket;
+  client: FoxgloveClient;
+  handshake: ReturnType<typeof setTimeout>;
+  info?: ServerInfo;
+  hiddenProbe?: number;
+};
+
+export type BridgeState = Readonly<{
+  status: "connecting" | "connected" | "retrying" | "closed";
+  detail?: string;
+  protocol?: string;
+  info?: ServerInfo;
+  channels: readonly Channel[];
+  services: readonly Service[];
+  includeHidden?: boolean;
+}>;
+
+export const EMPTY_STATE: BridgeState = { status: "closed", channels: [], services: [] };
+
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function serviceSchemas(service: Service) {
+  return {
+    request: service.request?.schema ?? service.requestSchema,
+    response: service.response?.schema ?? service.responseSchema,
+  };
+}
+
+export function canCallCdr(service: Service): boolean {
+  const schemas = serviceSchemas(service);
+  return (
+    schemas.request != undefined &&
+    schemas.response != undefined &&
+    [service.request, service.response].every(
+      (schema) => schema == undefined || (schema.encoding === "cdr" && schema.schemaEncoding === "ros2msg"),
+    )
+  );
+}
+
+export function diagnoseBridge(state: BridgeState) {
+  const missing = CAPABILITIES.filter((capability) => !state.info?.capabilities.includes(capability));
+  const actionServices = state.services.filter(({ name }) => /\/_action\/(send_goal|get_result|cancel_goal)$/.test(name));
+  const actionTopics = state.channels.filter(({ topic }) => /\/_action\/(feedback|status)$/.test(topic));
+  return {
+    missing,
+    cdr: state.info?.supportedEncodings?.includes("cdr") === true,
+    actionEndpointCount: actionServices.length + actionTopics.length,
+  };
+}
+
+export class Bridge {
+  #state = EMPTY_STATE;
+  #listen = new Set<() => void>();
+  #session?: Session;
+  #retry?: ReturnType<typeof setTimeout>;
+  #failures = 0;
+  #requestId = 0;
+  #pending = new Map<number, Pending>();
+
+  constructor(
+    readonly url: string,
+    private readonly createSocket: (url: string, protocols: string[]) => IWebSocket =
+      (url, protocols) => new WebSocket(url, protocols),
+  ) {}
+
+  getSnapshot = (): BridgeState => this.#state;
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.#listen.add(listener);
+    return () => { this.#listen.delete(listener); };
+  };
+
+  start(): void {
+    if (this.#session || this.#retry !== undefined) {
+      return;
+    }
+    this.#update({ ...EMPTY_STATE, status: "connecting" });
+    try {
+      const socket = this.createSocket(this.url, PROTOCOLS);
+      const client = new FoxgloveClient({ ws: socket });
+      const session: Session = {
+        socket,
+        client,
+        handshake: setTimeout(() => this.#disconnect(session, "No server information received"), 5_000),
+      };
+      this.#session = session;
+
+      const active = <T>(handler: (event: T) => void) => (event: T) => {
+        if (this.#session === session) {
+          handler(event);
+        }
+      };
+      client.on("serverInfo", active<ServerInfo>((info) => {
+        if (!PROTOCOLS.includes(socket.protocol)) {
+          this.#disconnect(session, "The server did not negotiate a Foxglove WebSocket protocol");
+          return;
+        }
+        clearTimeout(session.handshake);
+        this.#failures = 0;
+        session.info = info;
+        this.#update({ ...this.#state, status: "connected", info, protocol: socket.protocol, detail: undefined });
+        this.#checkHidden(session);
+      }));
+      client.on("advertise", active<Channel[]>((channels) => {
+        const byId = new Map(this.#state.channels.map((channel) => [channel.id, channel]));
+        for (const channel of channels) {
+          byId.set(channel.id, channel);
+        }
+        this.#update({ ...this.#state, channels: [...byId.values()] });
+      }));
+      client.on("unadvertise", active<number[]>((ids) => {
+        this.#update({ ...this.#state, channels: this.#state.channels.filter(({ id }) => !ids.includes(id)) });
+      }));
+      client.on("advertiseServices", active<Service[]>((services) => {
+        const byId = new Map(this.#state.services.map((service) => [service.id, service]));
+        for (const service of services) {
+          byId.set(service.id, service);
+        }
+        this.#update({ ...this.#state, services: [...byId.values()] });
+        this.#checkHidden(session);
+      }));
+      client.on("unadvertiseServices", active<number[]>((ids) => {
+        const removed = new Set(ids);
+        const probeRemoved = session.hiddenProbe !== undefined && removed.has(session.hiddenProbe);
+        if (probeRemoved) {
+          session.hiddenProbe = undefined;
+        }
+        this.#update({
+          ...this.#state,
+          services: this.#state.services.filter(({ id }) => !removed.has(id)),
+          includeHidden: probeRemoved ? undefined : this.#state.includeHidden,
+        });
+        for (const pending of this.#pending.values()) {
+          if (pending.serviceId !== undefined && removed.has(pending.serviceId)) {
+            pending.complete(new Error("Service was withdrawn by the bridge"));
+          }
+        }
+        this.#checkHidden(session);
+      }));
+      client.on("parameterValues", active<ParameterValues>((reply) => this.#receive(Number(reply.id), reply)));
+      client.on("fetchAssetResponse", active<FetchAssetResponse>((reply) => this.#receive(reply.requestId, reply)));
+      client.on("serviceCallResponse", active<ServiceCallResponse>((reply) => this.#receive(reply.callId, reply)));
+      client.on("serviceCallFailure", ({ callId, serviceId, message }) => {
+        const pending = this.#pending.get(callId);
+        if (this.#session === session && pending?.serviceId === serviceId) {
+          pending.complete(new Error(message));
+        }
+      });
+      client.on("close", (event) => this.#disconnect(session, event.reason || "Bridge connection closed"));
+      client.on("error", (error) => {
+        // An SDK may send operations that the protocol library does not use. Keep the
+        // connection until the socket closes, or until the server info deadline passes.
+        if (this.#session === session && !session.info) {
+          this.#update({ ...this.#state, detail: error.message });
+        }
+      });
+    } catch (error) {
+      this.#scheduleRetry(errorMessage(error));
+    }
+  }
+
+  stop(): void {
+    clearTimeout(this.#retry);
+    this.#retry = undefined;
+    this.#failures = 0;
+    this.#release(new Error("Bridge connection stopped"));
+    this.#update(EMPTY_STATE);
+  }
+
+  async getParameters(names: string[]): Promise<Parameter[]> {
+    const { client } = this.#ready("parameters");
+    return await this.#request("parameterValues", "Parameter read",
+      (id) => client.getParameters(names, String(id)),
+      (reply) => {
+        if (reply.op !== "parameterValues") {
+          throw new Error("Unexpected parameter response");
+        }
+        return reply.parameters;
+      });
+  }
+
+  async fetchAsset(uri: string): Promise<Uint8Array> {
+    const { client } = this.#ready("assets");
+    return await this.#request(BinaryOpcode.FETCH_ASSET_RESPONSE, "Asset fetch",
+      (id) => client.fetchAsset(uri, id),
+      (reply) => {
+        if (reply.op !== BinaryOpcode.FETCH_ASSET_RESPONSE) {
+          throw new Error("Unexpected asset response");
+        }
+        if (reply.status !== FetchAssetStatus.SUCCESS) {
+          throw new Error(reply.error || "Asset fetch failed");
+        }
+        const { buffer, byteOffset, byteLength } = reply.data;
+        return new Uint8Array(buffer, byteOffset, byteLength);
+      });
+  }
+
+  async callService(serviceId: number, request: unknown): Promise<unknown> {
+    const { client, info } = this.#ready("services");
+    const service = this.#state.services.find(({ id }) => id === serviceId);
+    if (service == undefined) {
+      throw new Error("Service is no longer advertised");
+    }
+    if (!info?.supportedEncodings?.includes("cdr") || !canCallCdr(service)) {
+      throw new Error("ROS 2 CDR request and response schemas are required");
+    }
+    const schemas = serviceSchemas(service);
+    const writer = new MessageWriter(parse(schemas.request ?? "", { ros2: true }));
+    const reader = new MessageReader(parse(schemas.response ?? "", { ros2: true }));
+    const data = writer.writeMessage(request);
+    return await this.#request(BinaryOpcode.SERVICE_CALL_RESPONSE, service.name,
+      (callId) => client.sendServiceCallRequest({ serviceId, callId, encoding: "cdr", data }),
+      (reply) => {
+        if (reply.op !== BinaryOpcode.SERVICE_CALL_RESPONSE || reply.encoding !== "cdr") {
+          throw new Error("Unexpected service response encoding");
+        }
+        return reader.readMessage(reply.data);
+      }, serviceId);
+  }
+
+  #ready(capability: string): Session {
+    const session = this.#session;
+    if (!session?.info) {
+      throw new Error("Bridge is disconnected");
+    }
+    if (!session.info.capabilities.includes(capability)) {
+      throw new Error(`Bridge does not advertise ${capability}`);
+    }
+    return session;
+  }
+
+  #request<T>(
+    op: Reply["op"],
+    label: string,
+    send: (id: number) => void,
+    decode: (reply: Reply) => T,
+    serviceId?: number,
+  ): Promise<T> {
+    const id = ++this.#requestId;
+    return new Promise((resolve, reject) => {
+      const complete = (result: Reply | Error) => {
+        clearTimeout(timeout);
+        this.#pending.delete(id);
+        try {
+          if (result instanceof Error) {
+            throw result;
+          }
+          resolve(decode(result));
+        } catch (error) {
+          reject(error);
+        }
+      };
+      const timeout = setTimeout(() => complete(new Error(`${label} timed out`)), 8_000);
+      this.#pending.set(id, { op, serviceId, complete });
+      try {
+        send(id);
+      } catch (error) {
+        complete(new Error(errorMessage(error)));
+      }
+    });
+  }
+
+  #receive(id: number, reply: Reply): void {
+    const pending = this.#pending.get(id);
+    if (pending?.op === reply.op &&
+      (reply.op !== BinaryOpcode.SERVICE_CALL_RESPONSE || pending.serviceId === reply.serviceId)) {
+      pending.complete(reply);
+    }
+  }
+
+  #checkHidden(session: Session): void {
+    if (session.hiddenProbe !== undefined || !session.info?.capabilities.includes("services")) {
+      return;
+    }
+    // The ROS bridge excludes its own node from getParameters, but advertises
+    // the node's standard read-only ROS service unless filtered by configuration.
+    const candidates = this.#state.services.filter((service) =>
+      service.type === GET_PARAMETERS &&
+      service.name.endsWith("/foxglove_bridge/get_parameters") &&
+      canCallCdr(service));
+    const service = candidates.find(({ name }) => name === "/foxglove_bridge/get_parameters")
+      ?? (candidates.length === 1 ? candidates[0] : undefined);
+    if (!service) {
+      return;
+    }
+    session.hiddenProbe = service.id;
+    void this.callService(service.id, { names: ["include_hidden"] }).then((reply) => {
+      const { values } = reply as { values?: { type: number; bool_value: boolean }[] };
+      const value = values?.[0];
+      if (this.#session === session && session.hiddenProbe === service.id && value?.type === 1) {
+        this.#update({ ...this.#state, includeHidden: value.bool_value });
+      }
+    }).catch(() => {
+      // Action advertisements remain a usable check even if the node is renamed
+      // or the bridge's own parameter services are filtered.
+    });
+  }
+
+  #update(state: BridgeState): void {
+    this.#state = state;
+    for (const listener of this.#listen) {
+      listener();
+    }
+  }
+
+  #release(reason: Error): void {
+    const session = this.#session;
+    this.#session = undefined;
+    if (session) {
+      clearTimeout(session.handshake);
+      session.socket.onerror = null;
+      session.socket.onopen = null;
+      session.socket.onmessage = null;
+      session.socket.onclose = null;
+      session.client.close();
+    }
+    for (const pending of this.#pending.values()) {
+      pending.complete(reason);
+    }
+  }
+
+  #disconnect(session: Session, detail: string): void {
+    if (this.#session === session) {
+      this.#release(new Error(detail));
+      this.#scheduleRetry(detail);
+    }
+  }
+
+  #scheduleRetry(detail: string): void {
+    const delay = Math.min(500 * 2 ** this.#failures++, 10_000);
+    this.#retry = setTimeout(() => {
+      this.#retry = undefined;
+      this.start();
+    }, delay);
+    this.#update({ ...EMPTY_STATE, status: "retrying", detail });
+  }
+}

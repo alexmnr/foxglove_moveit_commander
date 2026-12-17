@@ -1,0 +1,40 @@
+{
+  "name": "foxglove-moveit-commander",
+  "displayName": "MoveIt Commander",
+  "description": "A 3D viewport and ROS 2 bridge diagnostics for Foxglove",
+  "publisher": "rgt",
+  "version": "0.1.2",
+  "license": "BSD-3-Clause",
+  "main": "./dist/extension.js",
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "foxglove-extension build --mode production",
+    "foxglove:prepublish": "npm run build",
+    "package": "foxglove-extension package",
+    "local-install": "foxglove-extension install",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@foxglove/rosmsg": "5.0.5",
+    "@foxglove/rosmsg2-serialization": "3.1.2",
+    "@foxglove/ws-protocol": "0.8.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "@foxglove/extension": "3.6.1",
+    "@types/react": "18.3.32",
+    "@types/react-dom": "18.3.7",
+    "@types/three": "0.187.0",
+    "create-foxglove-extension": "1.3.2",
+    "css-loader": "7.1.2",
+    "style-loader": "4.0.0",
+    "typescript": "5.9.3",
+    "vitest": "3.2.7"
+  }
+}
