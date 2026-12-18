@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.1
+
+- Show recent collision-aware IK samples during continuous gizmo dragging. The release pose still gets its own validation status, and late intermediate replies are discarded.
+
+## 0.5.0
+
+- Validate dragged and numeric goals with collision-aware MoveIt IK over the bridge. Requests use the last accepted solution as the seed and superseded replies are discarded.
+- Show a translucent preview of the selected robot and hold the last accepted pose while a newer goal is pending, times out, or fails. Out-of-group joints keep following measured TF and driven mimic joints follow the IK solution.
+
 ## 0.4.4
 
 - Grouped Goal settings into Coordinates, Snap, and TCP Offset and removed the converted link pose readouts.

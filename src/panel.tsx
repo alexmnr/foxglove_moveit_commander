@@ -158,7 +158,10 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
   return (
     <div className="fgmc" data-theme={source.theme}>
       <Viewport theme={source.theme} settings={settings} url={connectionUrl(source.connection)}
-        camera={camera} report={updateReport} goal={goal} model={model} revision={revision} />
+        camera={camera} report={updateReport} goal={goal} model={model} robotId={id} group={group} revision={revision} />
+      {goal?.validation && (
+        <div className="fgmc-ik" data-state={goal.validation.state} role="status">{goal.validation.message}</div>
+      )}
       <div className="fgmc-hint" role="status">
         {!source.connection ? "Connect a Foxglove WebSocket to load models"
           : report.connection !== "connected" ? "Model connection · " + report.connection

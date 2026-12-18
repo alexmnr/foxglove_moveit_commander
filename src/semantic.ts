@@ -18,7 +18,7 @@ export type PlanningGroup = {
 };
 
 export type RobotShape = { name: string; links: string[]; joints: string[] };
-export type SemanticRobot = RobotShape & { groups: PlanningGroup[] };
+export type SemanticRobot = RobotShape & { root: string; groups: PlanningGroup[] };
 
 type Joint = { name: string; parent: string; child: string; fixed: boolean; mimic: boolean };
 
@@ -121,7 +121,9 @@ export function parseDescriptions(urdf: string, srdf: string): SemanticRobot {
       links: [tip, ...[...targets].filter((link) => link !== tip).sort()] });
   }
   if (!groups.length) throw new Error("No usable SRDF groups for this URDF");
-  return { name, links: [...links], joints: [...joints.keys()], groups };
+  const roots = [...links].filter((link) => !upstream.has(link));
+  if (roots.length !== 1) throw new Error("Expected one URDF root link");
+  return { name, root: roots[0]!, links: [...links], joints: [...joints.keys()], groups };
 }
 
 export type VisualModel = RobotShape & { source: string };

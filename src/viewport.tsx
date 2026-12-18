@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AxesHelper,
   Box3,
@@ -95,15 +95,19 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
   let lost = false;
   let goal: GoalSession | undefined;
   let model: string | undefined;
+  let robotId: string | undefined;
+  let group: string | undefined;
   const gizmo = new GoalGizmo(camera, canvas, controls, render);
-  scene.add(gizmo.root);
+  scene.add(gizmo.root, gizmo.accepted);
   function render() {
     if (frame === undefined && !lost) {
       frame = requestAnimationFrame(() => {
         frame = undefined;
         models?.update();
-        if (models && goal) goal.observe(models.measure(model, goal.link, goal.tip));
-        gizmo.update(models && goal);
+        const session = goal;
+        const accepted = models && session && robotId && group
+          ? models.updateGoal(session, model, robotId, group, () => gizmo.activeDrag(session)) : undefined;
+        gizmo.update(models && session, accepted);
         renderer.render(scene, camera);
       });
     }
@@ -145,9 +149,12 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
   resize();
 
   return {
-    edit(next: GoalSession | undefined, source: string | undefined) {
+    edit(next: GoalSession | undefined, source: string | undefined, id?: string, groupName?: string) {
+      if (goal !== next || model !== source || robotId !== id || group !== groupName) models?.clearGoal();
       goal = next;
       model = source;
+      robotId = id;
+      group = groupName;
       render();
     },
     configure(url: string | undefined, settings: Settings, report: (value: SceneReport) => void) {
@@ -232,20 +239,22 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
 
 export type CameraAction = { focus?: string };
 
-export function Viewport({ theme, settings, url, camera, report, goal, model, revision }: {
+export function Viewport({ theme, settings, url, camera, report, goal, model, robotId, group, revision }: {
   theme: Theme;
   settings: Settings;
   url?: string;
   camera?: CameraAction;
   goal?: GoalSession;
   model?: string;
+  robotId?: string;
+  group?: string;
   revision: number;
   report: (value: SceneReport) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const scene = useRef<ReturnType<typeof mountScene>>();
   const [error, setError] = useState<string>();
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!host.current) {
       return;
     }
@@ -267,9 +276,9 @@ export function Viewport({ theme, settings, url, camera, report, goal, model, re
   useEffect(() => {
     scene.current?.configure(url, settings, report);
   }, [url, settings, report]);
-  useEffect(() => {
-    scene.current?.edit(goal, model);
-  }, [goal, model, revision]);
+  useLayoutEffect(() => {
+    scene.current?.edit(goal, model, robotId, group);
+  }, [goal, model, robotId, group, revision]);
   useEffect(() => {
     if (camera?.focus) scene.current?.focus(camera.focus);
     else if (camera) scene.current?.reset();

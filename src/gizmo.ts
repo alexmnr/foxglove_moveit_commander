@@ -1,11 +1,12 @@
 import {
   ConeGeometry, CylinderGeometry, Group, MathUtils, Matrix4, Mesh, MeshBasicMaterial,
-  MeshPhongMaterial, PerspectiveCamera, Plane, Quaternion, Ray, Raycaster, SphereGeometry,
+  MeshPhongMaterial, OctahedronGeometry, PerspectiveCamera, Plane, Quaternion, Ray, Raycaster, SphereGeometry,
   TorusGeometry, Vector2, Vector3,
 } from "three";
 import type { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { disposeObject } from "./assets";
 import type { GoalSession } from "./goal";
+import { ACCEPTED_COLOR } from "./ikPreview";
 
 const axes = [new Vector3(1, 0, 0), new Vector3(0, 1, 0), new Vector3(0, 0, 1)];
 const colors = [0xff535e, 0x31d58a, 0x428dff];
@@ -71,6 +72,7 @@ function material(color: number, opacity = 1) {
 
 export class GoalGizmo {
   readonly root = new Group();
+  readonly accepted = new Group();
   private center: Handle;
   private handles: Handle[] = [];
   private tool = new Group();
@@ -83,6 +85,15 @@ export class GoalGizmo {
     private orbit: OrbitControls, private render: () => void) {
     this.root.visible = false;
     this.root.renderOrder = 1000;
+    this.accepted.visible = false;
+    this.accepted.renderOrder = 999;
+    const acceptedPaint = material(ACCEPTED_COLOR);
+    this.accepted.add(new Mesh(new OctahedronGeometry(6), acceptedPaint));
+    for (const axis of axes) {
+      const line = new Mesh(new CylinderGeometry(1.4, 1.4, 22, 8).translate(0, 11, 0), acceptedPaint);
+      line.quaternion.setFromUnitVectors(axes[1]!, axis);
+      this.accepted.add(line);
+    }
     this.tool.renderOrder = this.root.renderOrder;
     this.root.add(this.tool);
     const color = 0xe9f2fb;
@@ -126,13 +137,25 @@ export class GoalGizmo {
     window.addEventListener("blur", this.cancel);
   }
 
-  update(goal?: GoalSession) {
+  update(goal?: GoalSession, accepted?: Matrix4) {
     if (this.goal !== goal || !goal?.pose || (this.drag && this.drag.pose !== goal.pose)) this.cancel();
     this.goal = goal;
     this.root.visible = false;
+    this.accepted.visible = false;
     if (!goal?.pose || !this.canvas.clientHeight) return;
     const { root, camera } = this;
     camera.updateMatrixWorld();
+    if (accepted && goal.validation?.state !== "valid") {
+      this.accepted.position.setFromMatrixPosition(accepted);
+      this.accepted.quaternion.setFromRotationMatrix(accepted);
+      const acceptedDepth = -this.accepted.position.clone().applyMatrix4(camera.matrixWorldInverse).z;
+      this.accepted.visible = acceptedDepth >= camera.near && acceptedDepth <= camera.far;
+      this.accepted.scale.setScalar(2 * acceptedDepth / (camera.projectionMatrix.elements[5]! * this.canvas.clientHeight));
+    }
+    this.center.color = goal.validation?.state === "valid" ? ACCEPTED_COLOR :
+      goal.validation?.state === "pending" ? 0xffd189 :
+      goal.validation?.state === "failed" || goal.validation?.state === "timeout" ? 0xff737a : 0xe9f2fb;
+    if (this.hover !== this.center) this.center.material.color.setHex(this.center.color);
     root.position.setFromMatrixPosition(goal.pose);
     const depth = -root.position.clone().applyMatrix4(camera.matrixWorldInverse).z;
     if (depth < camera.near || depth > camera.far) return;
@@ -144,6 +167,11 @@ export class GoalGizmo {
     this.tool.visible = goal.axes === "display";
     this.tool.quaternion.copy(orientation);
     root.updateMatrixWorld(true);
+  }
+
+  activeDrag(goal: GoalSession): object | undefined {
+    if (this.goal === goal && this.drag?.pose === goal.pose) return this.drag;
+    return undefined;
   }
 
   private ray(event: PointerEvent) {
@@ -225,5 +253,6 @@ export class GoalGizmo {
     this.canvas.removeEventListener("lostpointercapture", this.end);
     window.removeEventListener("blur", this.cancel);
     disposeObject(this.root);
+    disposeObject(this.accepted);
   }
 }

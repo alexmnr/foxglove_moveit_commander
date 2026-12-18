@@ -1,6 +1,6 @@
 # MoveIt Commander for Foxglove
 
-MoveIt Commander displays live ROS 2 robots and cell geometry in a Three.js viewport. Phase 4 adds a six-axis goal editor for the selected MoveIt end effector. Edits stay in the panel. The extension sends no IK, planning or motion requests. URDF and TF visualization works before MoveIt starts.
+MoveIt Commander displays live ROS 2 robots and cell geometry in a Three.js viewport. Phase 5 validates six-axis end-effector goals with MoveIt IK and previews the accepted robot configuration. URDF and TF visualization works before MoveIt starts. Planning and execution are reserved for Phase 6.
 
 ## Build and install
 
@@ -35,7 +35,7 @@ The viewport uses the latest TF per child frame. Measured transforms take preced
 2. Check **Model**. The panel matches loaded models by namespace, robot name, links and joints. If more than one source matches equally well, choose the correct one. You can inspect a server before adding its visual model.
 3. Choose **Planning group** and **End-effector link**. The default is the SRDF chain tip, such as `ur20_tool0`. The list also includes rigidly connected links. A group known to lack an IK solver is disabled. If solver parameters are inaccessible, the panel reports **Solver unverified**.
 
-Under **MoveIt → Status**, **Joint state** tracks finite positions for the group's active joints on the namespaced `joint_states` topic or, if absent, `/joint_states`. Positions expire after two seconds without a sample. **IK** and **Planning** indicate interface availability. **Execution** reports the action separately and waits for current joint positions. Hover over a status row or warning icon for details. These checks do not send an IK request, plan, test controllers or move hardware.
+Under **MoveIt → Status**, **Joint state** tracks finite positions for the group's active joints on the namespaced `joint_states` topic or, if absent, `/joint_states`. Positions expire after two seconds without a sample. **IK** and **Planning** indicate interface availability. **Execution** reports the action separately and waits for current joint positions. Hover over a status row or warning icon for details. Goal validation status appears in the viewport.
 
 MoveIt selections last for the live session. Losing the server or disconnecting clears the selection and cancels pending reads. Choose the robot again after it returns. Saved visual models remain in the layout.
 
@@ -49,6 +49,16 @@ MoveIt selections last for the live session. Losing the server or disconnecting 
 5. Use the circular arrow beside **Goal** to **Reset goal to current pose**. Changing robot, group, end-effector link, model, frame prefix or display frame starts a fresh editing session. Goals and editing options are temporary.
 
 **TCP** defaults to the selected MoveIt link. Choose **Rigid offset** to reveal **Goal → TCP Offset**, where you can set the TCP position and orientation relative to that link. You can also select a live TF descendant of the planning group tip (`tool0` on UR20 and NEX10). The list includes both static and dynamic TF. For example, when the grinder is attached, its `grinder_tooltip` frame is selectable. When the tool moves back to the tray, its frames are removed from the available TCP choices. If the selected TCP becomes unavailable, the panel clears the goal and lets you choose another TCP. Changing the TCP or its configured offset initializes the goal from the measured pose.
+
+## Validate and preview a goal
+
+Drag the gizmo or enter a pose under **Goal → Coordinates**. The panel validates the corresponding MoveIt-link pose in the robot's URDF root frame. The editable gizmo follows the requested TCP, and the teal marker and translucent robot show the last accepted IK solution. Joints outside the planning group follow measured TF. Mimic joints driven by the group follow the preview solution.
+
+The viewport distinguishes pending validation, a solver failure and a timeout. During a drag, successful IK samples can advance the teal marker and preview while the gizmo follows the pointer. Intermediate replies arriving over 250 ms after their request are discarded. After release, only the final goal can advance the preview. When a goal fails, the preview holds the last accepted configuration. Resetting the goal or changing the arm, group, end-effector link, TCP or model clears the previous solution.
+
+The panel sends up to one request every 120 ms, with one in flight. The first request uses current measured joint positions. Later requests use the last accepted solution as the seed.
+
+IK checks self-collision and objects in the selected MoveIt planning scene. To participate in collision checking, cell geometry and attached tools must be present in that scene. Loading a visualization URDF in the panel only adds its visuals. MoveIt Jazzy can report `NO_IK_SOLUTION` when its solver exhausts the search budget. The panel shows **No collision-free IK solution found** for that response and reports explicit MoveIt and bridge deadline timeouts separately. [MoveIt Jazzy IK implementation](https://github.com/moveit/moveit2/blob/2.12.4/moveit_ros/move_group/src/default_capabilities/kinematics_service_capability.cpp)
 
 ### Required MoveIt interfaces
 
@@ -97,7 +107,7 @@ distrobox enter --no-tty --name ros2_jazzy -- zsh -c '
 '
 ```
 
-The target is Foxglove Desktop 3.7.0. Phase 4 was tested in a Chromium WebGL harness with Node.js 26.15, Three.js 0.187.0, urdf-loader 0.13.1 and ROS 2 Jazzy. The Phase 3 baseline used MoveIt 2.12.4 and Foxglove Bridge 3.6.3. The active WebSocket source is reported by [Foxglove’s extension API](https://docs.foxglove.dev/docs/extensions/extension-api/type-aliases/RenderState#connection).
+The target is Foxglove Desktop 3.7.0. The mock-cell checks use Node.js 26.15, Three.js 0.187.0, urdf-loader 0.13.1, ROS 2 Jazzy, MoveIt 2.12.4 and Foxglove Bridge 3.6.3. The active WebSocket source is reported by [Foxglove’s extension API](https://docs.foxglove.dev/docs/extensions/extension-api/type-aliases/RenderState#connection).
 
 ## Verification
 
@@ -107,7 +117,15 @@ For a read-only check against a running UR20, NEX10 and RGT cell, run this in th
 FOXGLOVE_CELL_URL=ws://127.0.0.1:8765 npm test -- test/cell.live.test.ts test/moveit.live.test.ts
 ```
 
-For Phase 4 Desktop acceptance, select each arm in turn, focus its model and drag each arrow and ring in both axis modes. Drag the center sphere diagonally and verify that the marker moves across the screen at the same depth and orientation. Check that only the marker moves and the camera works again after release. Try 0.01 m and 15° snapping, then type an exact pose off those increments. Switch the coordinate frame between `world` and the robot base and verify that the numeric pose changes while the marker stays in place. Select the robot’s `tc_hook` TCP and check that the marker starts at the hook. Select **Rigid offset** and enter 0.1 m along link X. Check that the marker starts at that offset along the link’s X axis. Switch robots and verify that the old goal clears.
+On the UR20 and NEX10 mock cell, run the Phase 5 acceptance checks in `ros2_jazzy`. They exercise reachable, unreachable, near-singular and self-colliding goals using IK, FK and state validity service calls. These calls leave the robot state and planning scene untouched.
+
+```zsh
+FOXGLOVE_IK_URL=ws://127.0.0.1:8765 npm test -- test/ik.live.test.ts
+```
+
+In Foxglove Desktop, select one arm, focus its model and drag the marker a short distance. Check that the translucent preview follows a reachable goal and the live robot stays in place. Enter a pose outside the arm's reach and confirm that the last accepted marker and preview stay in place. Drag quickly in both directions, then stop and check that validation settles on the final edit. Reset the goal and repeat on the other arm with a rigid TCP offset.
+
+To check the goal editor in Desktop, select each arm in turn, focus its model and drag each arrow and ring in both axis modes. Drag the center sphere diagonally and verify that the marker moves across the screen at the same depth and orientation. Check that camera controls work again after release. Try 0.01 m and 15° snapping, then type an exact pose off those increments. Switch the coordinate frame between `world` and the robot base and verify that the numeric pose changes while the marker stays in place. Select the robot’s `tc_hook` TCP and check that the marker starts at the hook. Select **Rigid offset** and enter 0.1 m along link X. Check that the marker starts at that offset along the link’s X axis. Switch robots and verify that the old goal clears.
 
 For the late-start test, use a separate, unused `ROS_DOMAIN_ID` in all demo shells. Start a local bridge on port 18765, `ros2 launch ur_robot_driver ur_rsp.launch.py ur_type:=ur5e robot_ip:=127.0.0.1 use_mock_hardware:=true` and `ros2 run joint_state_publisher joint_state_publisher` in separate shells. Run `FOXGLOVE_DEMO_URL=ws://127.0.0.1:18765 npm test -- test/moveit.live.test.ts`. Follow the prompts to start, stop and restart `ros2 launch ur_moveit_config ur_moveit.launch.py ur_type:=ur5e launch_rviz:=false`. The test expects the stock demo in the root namespace.
 

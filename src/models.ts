@@ -1,10 +1,13 @@
 import type { Channel, Service } from "@foxglove/ws-protocol";
 import type { Matrix4, Object3D } from "three";
+import type { URDFRobot } from "urdf-loader";
 import { createModelOpacity, disposeObject, loadRobot } from "./assets";
 import { Bridge, errorMessage, topic, type BridgeState } from "./bridge";
-import type { Measurement } from "./goal";
+import type { GoalSession, Measurement } from "./goal";
+import { IkValidator } from "./ik";
+import { IkPreview } from "./ikPreview";
 import { MoveItDiscovery, type MoveItReport } from "./moveit";
-import type { VisualModel } from "./semantic";
+import type { PlanningGroup, VisualModel } from "./semantic";
 import { DEFAULT_FRAME, type Model, type Settings } from "./settings";
 import { frameName, MeasuredRobot, TransformTree, type Transform } from "./transforms";
 
@@ -165,6 +168,9 @@ const TF_TOPICS = ["/tf", "/tf_static"] as const;
 
 export class LiveModels {
   private moveit: MoveItDiscovery;
+  private ik: IkValidator;
+  private preview?: IkPreview;
+  private binding?: { goal: GoalSession; epoch: number; group: PlanningGroup; robot: URDFRobot };
   private descriptions = new Map<string, Description>();
   private tree = new TransformTree();
   private streams: Record<(typeof TF_TOPICS)[number], Stream> = { "/tf": {}, "/tf_static": {} };
@@ -179,6 +185,7 @@ export class LiveModels {
     private report: (value: SceneReport) => void,
   ) {
     this.moveit = new MoveItDiscovery(bridge, render);
+    this.ik = new IkValidator(bridge, render);
     this.unsubscribe = bridge.subscribe(() => this.sync(this.settings));
     this.sync(settings);
   }
@@ -211,6 +218,7 @@ export class LiveModels {
     const selected = new Set(settings.models.map((m) => m.source));
     for (const [source, entry] of this.descriptions) {
       if (!selected.has(source) || !connected || entry.binding !== endpoint(state, source)) {
+        if (this.binding && this.binding.robot === entry.model?.robot) this.clearGoal();
         entry.dispose();
         this.descriptions.delete(source);
       }
@@ -264,6 +272,54 @@ export class LiveModels {
     return this.descriptions.get(source)?.model?.robot;
   }
 
+  updateGoal(goal: GoalSession, source: string | undefined, id: string, name: string, activeDrag: () => object | undefined) {
+    goal.observe(this.measure(source, goal.link, goal.tip));
+    const ik = this.moveit.kinematics(id, name);
+    const robot = source && this.robot(source);
+    const root = robot && ik && robot.links[ik.root];
+    const tcpPose = goal.pose;
+    const linkPose = goal.linkPose;
+    if (!robot || !ik || !root || !tcpPose || !linkPose) {
+      this.clearGoal();
+      const issue = goal.issue ?? (ik ? "Waiting for IK reference frame " + ik.root : "Waiting for MoveIt IK");
+      goal.reportValidation({ state: "waiting", message: issue });
+      return undefined;
+    }
+
+    const { epoch, revision } = goal;
+    const { group, serviceId, seed } = ik;
+    if (this.binding?.goal !== goal || this.binding.epoch !== epoch ||
+        this.binding.robot !== robot || this.binding.group !== group) {
+      this.clearGoal();
+      this.binding = { goal, epoch, group, robot };
+    }
+    const binding = this.binding;
+    const drag = activeDrag();
+    const active = () => this.binding === binding && goal.epoch === epoch && this.robot(source) === robot &&
+      this.moveit.kinematics(id, name)?.group === group;
+    root.updateWorldMatrix(true, false);
+    this.ik.update({
+      serviceId, group, frame: ik.root, link: goal.link, tcpPose, revision, seed,
+      linkPose: root.matrixWorld.clone().invert().multiply(linkPose),
+      current: () => goal.revision === revision && active(),
+      previewDuringDrag: drag ? () => activeDrag() === drag && active() : undefined,
+    });
+    if (this.ik.status) goal.reportValidation(this.ik.status);
+    const accepted = this.ik.accepted;
+    if (accepted) {
+      if (!this.preview) this.preview = new IkPreview(robot, accepted.joints, this.scene);
+      else this.preview.update(accepted.joints);
+    }
+    return accepted?.tcpPose;
+  }
+
+  clearGoal() {
+    this.binding = undefined;
+    this.ik.clear();
+    this.preview?.dispose();
+    this.preview = undefined;
+  }
+
   measure(source: string | undefined, link: string, tip: string): Measurement {
     const display = frameName(this.settings.frame) || DEFAULT_FRAME;
     const resolve = this.tree.resolve(display);
@@ -296,6 +352,8 @@ export class LiveModels {
   }
 
   dispose() {
+    this.clearGoal();
+    this.ik.dispose();
     this.unsubscribe();
     this.moveit.dispose();
     for (const stream of Object.values(this.streams)) stream.stop?.();

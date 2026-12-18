@@ -39,7 +39,7 @@ class Instance {
   private robot?: SemanticRobot;
   private issue?: string;
   private solvers = new Map<string, string>();
-  private seen = new Map<string, number>();
+  private samples = new Map<string, { position: number; stamp: number }>();
   private missing = new Map<string, string[]>();
   private jointStop?: () => void;
   private expiry: ReturnType<typeof setInterval>;
@@ -77,7 +77,7 @@ class Instance {
 
   private watchJoints(channel?: Channel) {
     this.jointStop?.();
-    this.seen.clear();
+    this.samples.clear();
     this.checkJoints();
     if (!channel) return;
     try {
@@ -86,10 +86,15 @@ class Instance {
         if (name.length !== position.length) return;
         const now = performance.now();
         for (const [index, joint] of name.entries()) {
-          if (Number.isFinite(position[index])) this.seen.set(joint, now);
-          else this.seen.delete(joint);
+          const value = position[index]!;
+          if (Number.isFinite(value)) this.samples.set(joint, { position: value, stamp: now });
+          else this.samples.delete(joint);
         }
-      }, () => this.seen.clear());
+        this.checkJoints();
+      }, () => {
+        this.samples.clear();
+        this.checkJoints();
+      });
     } catch {
       // Keep the description usable even without decodable joint samples.
     }
@@ -97,13 +102,30 @@ class Instance {
 
   private checkJoints() {
     const cutoff = performance.now() - STALE_MS;
-    for (const [name, stamp] of this.seen) if (stamp < cutoff) this.seen.delete(name);
+    for (const [name, { stamp }] of this.samples) if (stamp < cutoff) this.samples.delete(name);
     for (const group of this.robot?.groups ?? []) {
-      const missing = group.joints.filter((joint) => !this.seen.has(joint));
+      const missing = group.joints.filter((joint) => !this.samples.has(joint));
       if (missing.join() === this.missing.get(group.name)?.join()) continue;
       this.missing.set(group.name, missing);
       this.changed();
     }
+  }
+
+  kinematics(id: string, name: string) {
+    if (id !== this.id || !this.robot || !this.endpoints.ik) return undefined;
+    const group = this.robot.groups.find((entry) => entry.name === name);
+    if (!group || this.solvers.get(name) === "") return undefined;
+    const seed = () => {
+      const cutoff = performance.now() - STALE_MS;
+      const positions = new Map<string, number>();
+      for (const joint of group.joints) {
+        const sample = this.samples.get(joint);
+        if (!sample || sample.stamp < cutoff) return undefined;
+        positions.set(joint, sample.position);
+      }
+      return positions;
+    };
+    return { group, root: this.robot.root, serviceId: this.endpoints.ik.id, seed };
   }
 
   private async parameter(name: string, signal: AbortSignal): Promise<string | undefined> {
@@ -229,6 +251,14 @@ export class MoveItDiscovery {
   report(models: VisualModel[]) {
     return [...this.instances.values()].map((instance) => instance.report(models))
       .sort((a, b) => a.node.localeCompare(b.node));
+  }
+
+  kinematics(id: string, group: string) {
+    for (const instance of this.instances.values()) {
+      const match = instance.kinematics(id, group);
+      if (match) return match;
+    }
+    return undefined;
   }
 
   dispose() {

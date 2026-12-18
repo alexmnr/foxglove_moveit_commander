@@ -1,4 +1,5 @@
 import { Euler, MathUtils, Matrix4, Vector3 } from "three";
+import { samePose, type IkStatus } from "./ik";
 
 type Triple = [number, number, number];
 export type Coordinates = { xyz: Triple; rpy: Triple };
@@ -43,6 +44,9 @@ export class GoalSession {
   issue?: string;
   pose?: Matrix4;
   values?: Coordinates;
+  revision = 0;
+  epoch = 0;
+  validation?: IkStatus;
   private linkToTcp?: Matrix4;
   private references = new Map<string, Matrix4>();
   private displayFromReference?: Matrix4 = identity;
@@ -87,19 +91,23 @@ export class GoalSession {
       if (this.pose || changed || referenceMoved) this.reset();
       return;
     }
-    const offsetMoved = !this.linkToTcp?.equals(offset);
-    this.linkToTcp = offset;
+    const offsetMoved = !this.linkToTcp || !samePose(this.linkToTcp, offset);
+    if (offsetMoved) this.linkToTcp = offset;
     if (!this.pose) {
       this.setPose(current.clone().multiply(offset));
     } else if (changed || referenceMoved || offsetMoved) {
       // A moving reference or attached TCP updates the numeric conversion.
       // The requested TCP pose stays where the user placed it in the viewport.
       if (referenceMoved) this.values = this.readPose(this.pose);
+      if (offsetMoved) this.revision++;
       this.changed();
     }
   }
 
   reset() {
+    this.epoch++;
+    this.revision++;
+    this.validation = undefined;
     this.linkToTcp = undefined;
     this.pose = this.values = undefined;
     this.changed();
@@ -107,8 +115,15 @@ export class GoalSession {
 
   setPose(pose: Matrix4, values = this.readPose(pose)) {
     if (!pose.elements.every(Number.isFinite)) return;
+    if (!this.pose || !samePose(this.pose, pose)) this.revision++;
     this.pose = pose;
     this.values = values;
+    this.changed();
+  }
+
+  reportValidation(status: IkStatus) {
+    if (this.validation?.message === status.message && this.validation.state === status.state) return;
+    this.validation = status;
     this.changed();
   }
 

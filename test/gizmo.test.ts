@@ -45,10 +45,13 @@ it.each(["tool", "display"])("drags the center sphere in the camera plane with %
 
     pointer("pointerdown", grab);
     expect(orbit.enabled).toBe(false);
+    const gesture = gizmo.activeDrag(goal);
+    expect(gesture).toBeDefined();
     pointer("pointermove", grab);
     expect(new Vector3().setFromMatrixPosition(goal.pose!).distanceTo(center)).toBeLessThan(1e-8);
     const moveTo = grab.clone().addScaledVector(right, 0.124).addScaledVector(up, -0.176);
     pointer("pointermove", moveTo);
+    expect(gizmo.activeDrag(goal)).toBe(gesture);
     const moved = new Vector3().setFromMatrixPosition(goal.pose!).sub(center);
     expect(moved.dot(right)).toBeCloseTo(0.124, 8);
     expect(moved.dot(up)).toBeCloseTo(-0.176, 8);
@@ -56,6 +59,7 @@ it.each(["tool", "display"])("drags the center sphere in the camera plane with %
     expect(goal.pose!.clone().setPosition(center)).toEqual(start);
     pointer("pointerup", moveTo);
     expect(orbit.enabled).toBe(true);
+    expect(gizmo.activeDrag(goal)).toBeUndefined();
 
     goal.setPose(start);
     goal.edit("translationSnap", 0.05);

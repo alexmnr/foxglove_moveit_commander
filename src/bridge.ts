@@ -69,6 +69,8 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+export class BridgeTimeout extends Error {}
+
 export function readIncludeHidden(response: unknown): boolean | undefined {
   const reply = response as { values?: { type?: number; bool_value?: boolean }[] } | undefined;
   const value = reply?.values?.[0];
@@ -423,7 +425,7 @@ export class Bridge {
           reject(error);
         }
       };
-      const timeout = setTimeout(() => complete(new Error(`${label} timed out`)), 8_000);
+      const timeout = setTimeout(() => complete(new BridgeTimeout(`${label} timed out`)), 8_000);
       signal?.addEventListener("abort", abort, { once: true });
       this.#pending.set(id, { op, serviceId, complete });
       try {
