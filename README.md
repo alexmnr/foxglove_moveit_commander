@@ -1,6 +1,6 @@
 # MoveIt Commander for Foxglove
 
-MoveIt Commander displays live ROS 2 robots and cell geometry in a Three.js viewport. Phase 3 discovers MoveIt servers and lets you select a robot, planning group and end-effector link. It is read-only. URDF and TF visualization works before MoveIt starts.
+MoveIt Commander displays live ROS 2 robots and cell geometry in a Three.js viewport. Phase 4 adds a six-axis goal editor for the selected MoveIt end effector. Edits stay in the panel. The extension sends no IK, planning or motion requests. URDF and TF visualization works before MoveIt starts.
 
 ## Build and install
 
@@ -38,6 +38,18 @@ The viewport uses the latest TF per child frame. Measured transforms take preced
 **Joint state** tracks finite positions for the group's active joints on the namespaced `joint_states` topic or, if absent, `/joint_states`. Positions expire after two seconds without a sample. **IK** and **Planning** indicate interface availability. **Execution** reports the action separately and waits for current joint positions. These checks do not send an IK request, plan, test controllers or move hardware.
 
 MoveIt selections last for the live session. Losing the server or disconnecting clears the selection and cancels pending reads. Choose the robot again after it returns. Saved visual models remain in the layout.
+
+## Edit a goal
+
+1. Select a MoveIt robot and show its matching model. When the end-effector link has a measured pose, the marker starts there. The live robot continues following TF while the goal stays where you put it.
+2. Drag an arrow to translate along one axis, a ring to rotate, or the center sphere to move freely in the plane parallel to the camera view. Red is X, green is Y and blue is Z. Hover highlights the active handle in gold. The camera stays fixed during the drag. Orbit the view if two handles overlap.
+3. The gizmo defaults to the goal TCP orientation (**Tool**). Open **Goal → Gizmo axes** to switch to **Display**. In display mode the short inner axes show the TCP orientation. The center sphere follows the camera view in both modes.
+4. Enter **Position** in meters and **Orientation** as fixed-axis roll, pitch and yaw in degrees. Both are expressed in the display frame regardless of the gizmo axes. **Move snap** and **Rotate snap** set drag increments from the start of each gesture. Zero disables snapping. Numeric edits remain exact.
+5. Use the circular arrow beside **Goal** to **Reset goal to current pose**. Changing robot, group, end-effector link, model, frame prefix or display frame starts a fresh editing session. Goals and editing options are temporary.
+
+**TCP** defaults to the selected MoveIt link. Choose **Rigid offset** to enter the TCP position and orientation relative to that link, or select a descendant connected through `/tf_static` only. For example, `ur20_tc_hook` is a fixed descendant of `ur20_tool0`. A path through a dynamically attached tool is excluded. Changing the TCP or its offset resets the goal from the measured pose. If a required transform disappears, the panel clears the goal until the path is available again.
+
+For a nondefault TCP, the read-only **Link position** and **Link RPY** fields show the corresponding MoveIt link goal in the display frame. The panel computes `display_T_link = display_T_tcp × inverse(link_T_tcp)`, including the offset rotation.
 
 ### Required MoveIt interfaces
 
@@ -86,15 +98,17 @@ distrobox enter --no-tty --name ros2_jazzy -- zsh -c '
 '
 ```
 
-The target is Foxglove Desktop 3.7.0. Phase 3 was tested in a Chromium WebGL harness with Node.js 26.15, Three.js 0.187.0, urdf-loader 0.13.1, ROS 2 Jazzy, MoveIt 2.12.4 and Foxglove Bridge 3.6.3. The active WebSocket source is reported by [Foxglove’s extension API](https://docs.foxglove.dev/docs/extensions/extension-api/type-aliases/RenderState#connection).
+The target is Foxglove Desktop 3.7.0. Phase 4 was tested in a Chromium WebGL harness with Node.js 26.15, Three.js 0.187.0, urdf-loader 0.13.1 and ROS 2 Jazzy. The Phase 3 baseline used MoveIt 2.12.4 and Foxglove Bridge 3.6.3. The active WebSocket source is reported by [Foxglove’s extension API](https://docs.foxglove.dev/docs/extensions/extension-api/type-aliases/RenderState#connection).
 
 ## Verification
 
-For a read-only check against a running UR20, NEX10 and RGT cell, run this in the extension directory inside `ros2_jazzy`. The tests compare every URDF link to TF and check both MoveIt servers, groups, tips, solver settings, joint positions and action endpoints.
+For a read-only check against a running UR20, NEX10 and RGT cell, run this in the extension directory inside `ros2_jazzy`. The tests compare every URDF link to TF and check both MoveIt servers, groups, tips, solver settings, joint positions, action endpoints and fixed tool-hook goal conversions.
 
 ```zsh
 FOXGLOVE_CELL_URL=ws://127.0.0.1:8765 npm test -- test/cell.live.test.ts test/moveit.live.test.ts
 ```
+
+For Phase 4 Desktop acceptance, select each arm in turn, focus its model and drag each arrow and ring in both axis modes. Drag the center sphere diagonally and verify that the marker moves across the screen at the same depth and orientation. Check that only the marker moves and the camera works again after release. Try 0.01 m and 15° snapping, then type an exact pose off those increments. Reset and select the robot’s `tc_hook` TCP. The link readout should match the original measured pose. With a rigid offset of 0.1 m along link X and zero offset rotation, enter TCP XYZ (1, 2, 3) and RPY (0, 0, 90°) in `world`. The link XYZ should read (1, 1.9, 3) even on a rotated base. Switch robots and verify that the old goal clears.
 
 For the late-start test, use a separate, unused `ROS_DOMAIN_ID` in all demo shells. Start a local bridge on port 18765, `ros2 launch ur_robot_driver ur_rsp.launch.py ur_type:=ur5e robot_ip:=127.0.0.1 use_mock_hardware:=true` and `ros2 run joint_state_publisher joint_state_publisher` in separate shells. Run `FOXGLOVE_DEMO_URL=ws://127.0.0.1:18765 npm test -- test/moveit.live.test.ts`. Follow the prompts to start, stop and restart `ros2 launch ur_moveit_config ur_moveit.launch.py ur_type:=ur5e launch_rviz:=false`. The test expects the stock demo in the root namespace.
 

@@ -1,9 +1,9 @@
 {
   "name": "moveit_commander",
   "displayName": "moveit_commander",
-  "description": "Visualize live ROS 2 robots and select MoveIt planning groups and end-effector links in Foxglove",
+  "description": "Visualize live ROS 2 robots and edit six-axis MoveIt goals in Foxglove",
   "publisher": "Alexander Minor",
-  "version": "0.3.0",
+  "version": "0.4.1",
   "license": "BSD-3-Clause",
   "main": "./dist/extension.js",
   "files": [

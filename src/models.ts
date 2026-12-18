@@ -2,6 +2,7 @@ import type { Channel, Service } from "@foxglove/ws-protocol";
 import type { Object3D } from "three";
 import { createModelOpacity, disposeObject, loadRobot } from "./assets";
 import { Bridge, errorMessage, topic, type BridgeState } from "./bridge";
+import type { Measurement } from "./goal";
 import { MoveItDiscovery, type MoveItReport } from "./moveit";
 import type { VisualModel } from "./semantic";
 import { DEFAULT_FRAME, type Model, type Settings } from "./settings";
@@ -261,6 +262,22 @@ export class LiveModels {
 
   robot(source: string) {
     return this.descriptions.get(source)?.model?.robot;
+  }
+
+  measure(source: string | undefined, link: string): Measurement {
+    const model = this.settings.models.find((entry) => entry.source === source);
+    const robot = model && this.robot(model.source);
+    if (!model || !robot) return { descendants: new Map(), issue: "Add or select the matching robot model." };
+    const name = frameName(model.prefix + link);
+    const descendants = this.tree.fixedDescendants(name);
+    if (!model.visible || !model.opacity) return { descendants, issue: "Show the selected robot model." };
+    const node = robot.links[link];
+    if (!node) return { descendants, issue: "Model has no link " + link };
+    for (let parent: Object3D | null = node; parent; parent = parent.parent) {
+      if (!parent.visible) return { descendants, issue: "Waiting for TF to " + name };
+    }
+    node.updateWorldMatrix(true, false);
+    return { current: node.matrixWorld, descendants };
   }
 
   dispose() {

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.1
+
+- Defaulted the goal gizmo to tool axes and added a center sphere for translation parallel to the camera view.
+
+## 0.4.0
+
+- Added a draggable six-axis goal marker with display and tool axes, optional snapping and camera locking during drags.
+- Added native goal settings for exact XYZ and roll, pitch and yaw entry, reset to the measured pose, rigid TCP offsets and fixed TF descendants.
+- Added converted link pose readouts and tests for pointer gestures, goal resets and both live robots’ tool frames. Goal editing stays local to the panel.
+
 ## 0.3.0
 
 - Added MoveIt discovery by service and action type, with graph-based provider tracking.

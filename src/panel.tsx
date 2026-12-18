@@ -1,9 +1,12 @@
 import type { PanelExtensionContext, SettingsTreeChildren } from "@foxglove/extension";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
+import { GoalSession } from "./goal";
+import { goalSettings } from "./goalSettings";
 import { EMPTY_REPORT, type SceneReport } from "./models";
 import { moveItSettings, selectMoveIt, type Selection } from "./moveitSettings";
 import { boundedNumber, connectionUrl, DEFAULT_FRAME, DEFAULT_OPACITY, readSettings, VIEW_LIMITS } from "./settings";
 import { useFoxgloveSource } from "./source";
+import { frameName } from "./transforms";
 import { Viewport, type CameraAction } from "./viewport";
 import "./panel.css";
 
@@ -16,6 +19,14 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
   const [camera, setCamera] = useState<CameraAction>();
   const [report, setReport] = useState(EMPTY_REPORT);
   const [selection, setSelection] = useState<Selection>({});
+  const { id, group, link } = selection;
+  const model = selection.model ?? report.moveit.find((entry) => entry.id === id)
+    ?.groups.find((entry) => entry.name === group)?.automatic;
+  const prefix = settings.models.find((entry) => entry.source === model)?.prefix;
+  const frame = frameName(settings.frame) || DEFAULT_FRAME;
+  const [revision, refreshGoal] = useReducer((n: number) => n + 1, 0);
+  const goal = useMemo(() => link ? new GoalSession(link, frame, refreshGoal) : undefined,
+    [id, group, link, model, prefix, frame]);
   const updateReport = useCallback((next: SceneReport) => {
     setReport(next);
     setSelection((current) => selectMoveIt(next.moveit, current));
@@ -60,6 +71,7 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
     context.updatePanelSettingsEditor({
       nodes: {
         moveit: moveItSettings(report.moveit, selection),
+        ...(goal ? { goal: goalSettings(goal) } : {}),
         view: {
           label: "View",
           warning: report.tfErrors.join("\n") || undefined,
@@ -102,6 +114,7 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
           const { id, path } = action.payload;
           const key = path[1];
           if (id === "reset-camera") setCamera({});
+          if (id === "reset-goal") goal?.reset();
           if (id === "focus" && key) setCamera({ focus: key });
           if (id === "remove" && path[0] === "models" && key) {
             setSettings((s) => ({ ...s, models: s.models.filter((m) => m.source !== key) }));
@@ -111,7 +124,9 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
         const { path, value } = action.payload;
         const [section, key, field] = path;
         const text = typeof value === "string" ? value.trim() : "";
-        if (section === "moveit") {
+        if (section === "goal" && key) {
+          goal?.edit(key, value);
+        } else if (section === "moveit") {
           setSelection((current) => selectMoveIt(report.moveit, current, key, text));
         } else if (section === "models" && key === "source") {
           if (available.includes(text)) addModel(text);
@@ -137,12 +152,12 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
         }
       },
     });
-  }, [context, settings, report, selection]);
+  }, [context, settings, report, selection, goal, revision]);
 
   return (
     <div className="fgmc" data-theme={source.theme}>
       <Viewport theme={source.theme} settings={settings} url={connectionUrl(source.connection)}
-        camera={camera} report={updateReport} />
+        camera={camera} report={updateReport} goal={goal} model={model} revision={revision} />
       <div className="fgmc-hint" role="status">
         {!source.connection ? "Connect a Foxglove WebSocket to load models"
           : report.connection !== "connected" ? "Model connection · " + report.connection

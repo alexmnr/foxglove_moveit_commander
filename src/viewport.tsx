@@ -18,6 +18,8 @@ import {
 } from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { Bridge } from "./bridge";
+import { GoalGizmo } from "./gizmo";
+import type { GoalSession } from "./goal";
 import { EMPTY_REPORT, LiveModels, type SceneReport } from "./models";
 import { VIEW_DEFAULTS, type Settings } from "./settings";
 
@@ -91,11 +93,17 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
   let models: LiveModels | undefined;
   let bridge: Bridge | undefined;
   let lost = false;
+  let goal: GoalSession | undefined;
+  let model: string | undefined;
+  const gizmo = new GoalGizmo(camera, canvas, controls, render);
+  scene.add(gizmo.root);
   function render() {
     if (frame === undefined && !lost) {
       frame = requestAnimationFrame(() => {
         frame = undefined;
         models?.update();
+        if (models && goal) goal.observe(models.measure(model, goal.link));
+        gizmo.update(models && goal);
         renderer.render(scene, camera);
       });
     }
@@ -137,6 +145,11 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
   resize();
 
   return {
+    edit(next: GoalSession | undefined, source: string | undefined) {
+      goal = next;
+      model = source;
+      render();
+    },
     configure(url: string | undefined, settings: Settings, report: (value: SceneReport) => void) {
       if (gridSpacing !== settings.gridSpacing) {
         gridSpacing = settings.gridSpacing;
@@ -193,6 +206,7 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
       controls.update();
     },
     dispose() {
+      gizmo.dispose();
       models?.dispose();
       bridge?.stop();
       if (frame !== undefined) {
@@ -218,11 +232,14 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
 
 export type CameraAction = { focus?: string };
 
-export function Viewport({ theme, settings, url, camera, report }: {
+export function Viewport({ theme, settings, url, camera, report, goal, model, revision }: {
   theme: Theme;
   settings: Settings;
   url?: string;
   camera?: CameraAction;
+  goal?: GoalSession;
+  model?: string;
+  revision: number;
   report: (value: SceneReport) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
@@ -250,6 +267,9 @@ export function Viewport({ theme, settings, url, camera, report }: {
   useEffect(() => {
     scene.current?.configure(url, settings, report);
   }, [url, settings, report]);
+  useEffect(() => {
+    scene.current?.edit(goal, model);
+  }, [goal, model, revision]);
   useEffect(() => {
     if (camera?.focus) scene.current?.focus(camera.focus);
     else if (camera) scene.current?.reset();

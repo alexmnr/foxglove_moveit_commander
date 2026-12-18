@@ -47,6 +47,10 @@ it("selects a late MoveIt server, maps ambiguous models, and clears obsolete gro
     await publish(instance);
     expect(fields().robot?.disabled).toBe(false);
     await select("robot", "one");
+    const goal = () => editor.nodes.goal!;
+    expect(goal().fields?.tcp?.value).toBe("link");
+    expect(goal().fields?.xyz?.disabled).toBe(true);
+    expect(goal().actions?.[0]).toMatchObject({ label: "Reset goal to current pose", disabled: true });
     expect(fields().group?.value).toBe("arm");
     expect(fields().link?.value).toBe("tool0");
     expect(fields().ik?.value).toBe("Available");
@@ -56,8 +60,20 @@ it("selects a late MoveIt server, maps ambiguous models, and clears obsolete gro
     expect(fields().model?.warning).toContain("Choose");
     await select("model", "/b/robot_description");
     expect(fields().model?.value).toBe("/b/robot_description");
+    const offset = () => act(() => editor.actionHandler({
+      action: "update", payload: { path: ["goal", "tcp"], input: "select", value: "offset" },
+    }));
+    await offset();
+    expect(goal().fields?.offsetXYZ?.value).toEqual([0, 0, 0]);
+    await publish(instance);
+    expect(goal().fields?.tcp?.value).toBe("offset");
     await select("link", "flange");
     expect(fields().link?.value).toBe("flange");
+    expect(goal().fields?.tcp?.value).toBe("link");
+    await offset();
+    await select("group", "other");
+    expect(goal().fields?.tcp?.value).toBe("link");
+    await select("group", "arm");
     await select("link", "tool0");
     await select("group", "other");
     expect(fields().link?.value).toBe("flange");
@@ -69,6 +85,7 @@ it("selects a late MoveIt server, maps ambiguous models, and clears obsolete gro
     expect(fields().model?.value).toBeUndefined();
     expect(fields().execution?.value).toBe("Action available");
     await publish({ ...instance, id: "new" });
+    expect(goal()).toBeUndefined();
     expect(fields().robot?.value).toBeUndefined();
     expect(fields().group).toBeUndefined();
     await select("robot", "new");

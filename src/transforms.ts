@@ -48,6 +48,25 @@ export class TransformTree {
     return [...names].sort();
   }
 
+  // A dynamic edge wins even when an older static edge is still cached.
+  // Do not offer a detachable tool or anything downstream of a moving joint.
+  fixedDescendants(root: string) {
+    const children = new Map<string, string[]>();
+    for (const [child, { parent }] of this.fixed) {
+      if (this.dynamic.has(child)) continue;
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent)!.push(child);
+    }
+    const offsets = new Map([[root, new Matrix4()]]);
+    for (const [parent, pose] of offsets) {
+      for (const child of children.get(parent) ?? []) {
+        if (!offsets.has(child)) offsets.set(child, pose.clone().multiply(this.fixed.get(child)!.matrix));
+      }
+    }
+    offsets.delete(root);
+    return offsets;
+  }
+
   // Resolve in both directions, including sibling frames. Never borrow an
   // origin from another disconnected tree or loop indefinitely on invalid TF.
   resolve(display: string, fallback = new Map<string, Edge>()) {

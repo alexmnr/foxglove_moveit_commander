@@ -3,6 +3,7 @@ import { Quaternion, Vector3 } from "three";
 import URDFLoader from "urdf-loader";
 import { expect, it, vi } from "vitest";
 import { Bridge } from "../src/bridge";
+import { GoalSession } from "../src/goal";
 import { discoverTopics } from "../src/models";
 import { MeasuredRobot, TransformTree, type Transform } from "../src/transforms";
 
@@ -73,6 +74,28 @@ it.skipIf(!url)("places the live cell's URDF links at their TF poses using read-
     }, { timeout: 10000, interval: 200 });
     expect(errors).toEqual([]);
     for (const name of ["ur20", "nex10"]) {
+      const link = name + "_tool0";
+      const hook = name + "_tc_hook";
+      const resolve = tree.resolve("world");
+      const current = resolve(link)!;
+      const sample = { current, descendants: tree.fixedDescendants(link) };
+      const goal = new GoalSession(link, "world", vi.fn());
+      goal.observe(sample);
+      expect(goal.frames).toContain(hook);
+      goal.edit("tcp", "tf:" + hook);
+      goal.observe(sample);
+      const expected = resolve(hook)!;
+      for (const [i, value] of expected.elements.entries()) {
+        expect(goal.pose!.elements[i]).toBeCloseTo(value, 8);
+        expect(goal.linkPose!.elements[i]).toBeCloseTo(current.elements[i]!, 8);
+      }
+      goal.edit("xyz", [0.32, 0.08, 0.86]);
+      goal.edit("rpy", [45, -15, 90]);
+      const linkGoal = goal.linkPose!;
+      const hookInLink = current.clone().invert().multiply(expected);
+      const reconstructed = linkGoal.multiply(hookInLink);
+      goal.pose!.elements.forEach((value, i) => expect(reconstructed.elements[i]).toBeCloseTo(value, 8));
+
       const node = "/" + name + "/robot_state_publisher";
       const service = bridge.getSnapshot().services.find((s) => s.name === node + "/get_parameters")!;
       const reply = await bridge.callService(service.id, { names: ["robot_description"] });
