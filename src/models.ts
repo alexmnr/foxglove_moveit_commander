@@ -1,7 +1,9 @@
 import type { Channel, Service } from "@foxglove/ws-protocol";
 import type { Object3D } from "three";
 import { createModelOpacity, disposeObject, loadRobot } from "./assets";
-import { Bridge, errorMessage, type BridgeState } from "./bridge";
+import { Bridge, errorMessage, topic, type BridgeState } from "./bridge";
+import { MoveItDiscovery, type MoveItReport } from "./moveit";
+import type { VisualModel } from "./semantic";
 import { DEFAULT_FRAME, type Model, type Settings } from "./settings";
 import { frameName, MeasuredRobot, TransformTree, type Transform } from "./transforms";
 
@@ -12,16 +14,12 @@ export type SceneReport = {
   topics: string[];
   frames: string[];
   models: Record<string, ModelStatus>;
+  moveit: MoveItReport[];
   tfErrors: string[];
 };
 export const EMPTY_REPORT: SceneReport = {
-  connection: "No live WebSocket", topics: [], frames: [DEFAULT_FRAME], models: {}, tfErrors: [],
+  connection: "No live WebSocket", topics: [], frames: [DEFAULT_FRAME], models: {}, moveit: [], tfErrors: [],
 };
-
-function topic(state: BridgeState, name: string, type: string) {
-  if (state.publishedTopics && !state.publishedTopics.has(name)) return undefined;
-  return state.channels.find((c) => c.topic === name && c.schemaName === type);
-}
 
 export function discoverTopics(state: BridgeState) {
   const topics = state.channels.filter((c) => c.schemaName === "std_msgs/msg/String" &&
@@ -165,6 +163,7 @@ type Stream = { channel?: Channel; stop?: () => void; error?: string };
 const TF_TOPICS = ["/tf", "/tf_static"] as const;
 
 export class LiveModels {
+  private moveit: MoveItDiscovery;
   private descriptions = new Map<string, Description>();
   private tree = new TransformTree();
   private streams: Record<(typeof TF_TOPICS)[number], Stream> = { "/tf": {}, "/tf_static": {} };
@@ -178,6 +177,7 @@ export class LiveModels {
     private render: () => void,
     private report: (value: SceneReport) => void,
   ) {
+    this.moveit = new MoveItDiscovery(bridge, render);
     this.unsubscribe = bridge.subscribe(() => this.sync(this.settings));
     this.sync(settings);
   }
@@ -186,6 +186,7 @@ export class LiveModels {
     this.settings = settings;
     const state = this.bridge.getSnapshot();
     const connected = state.status === "connected";
+    this.moveit.sync(state);
     for (const key of TF_TOPICS) {
       const channel = connected ? topic(state, key, "tf2_msgs/msg/TFMessage") : undefined;
       if (this.streams[key].channel === channel) continue;
@@ -233,6 +234,7 @@ export class LiveModels {
       topics: discoverTopics(state),
       frames: this.tree.frames(),
       models: {},
+      moveit: [],
       tfErrors: [],
     };
     for (const key of TF_TOPICS) {
@@ -241,10 +243,15 @@ export class LiveModels {
       else if (!stream.channel && state.status === "connected") report.tfErrors.push("Waiting for " + key);
     }
     const frame = frameName(this.settings.frame) || DEFAULT_FRAME;
+    const visuals: VisualModel[] = [];
     for (const model of this.settings.models) {
       const entry = this.descriptions.get(model.source);
       if (entry) report.models[model.source] = entry.update(this.tree, frame, model);
+      const robot = entry?.model?.robot;
+      if (robot) visuals.push({ source: model.source, name: robot.robotName,
+        links: Object.keys(robot.links), joints: Object.keys(robot.joints) });
     }
+    report.moveit = this.moveit.report(visuals);
     const signature = JSON.stringify(report);
     if (signature !== this.lastReport) {
       this.lastReport = signature;
@@ -258,6 +265,7 @@ export class LiveModels {
 
   dispose() {
     this.unsubscribe();
+    this.moveit.dispose();
     for (const stream of Object.values(this.streams)) stream.stop?.();
     for (const entry of this.descriptions.values()) entry.dispose();
     this.descriptions.clear();

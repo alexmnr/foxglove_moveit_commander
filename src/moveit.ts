@@ -1,0 +1,238 @@
+import type { Channel } from "@foxglove/ws-protocol";
+import { Bridge, errorMessage, type BridgeState } from "./bridge";
+import { discoverMoveIt, type MoveItEndpoints } from "./interfaces";
+import { matchModels, parseDescriptions, type PlanningGroup, type SemanticRobot, type VisualModel } from "./semantic";
+
+export type GroupReport = PlanningGroup & {
+  solver?: string;
+  missingJoints: string[];
+  sources: string[];
+  automatic?: string;
+};
+export type MoveItReport = {
+  id: string;
+  node: string;
+  namespace: string;
+  robot?: string;
+  issue?: string;
+  ik?: string;
+  plan?: string;
+  execution?: string;
+  jointTopic?: string;
+  groups: GroupReport[];
+};
+
+const URDF = "robot_description";
+const SRDF = "robot_description_semantic";
+const STALE_MS = 2000;
+let generation = 0;
+
+// The graph may keep the same node name through a restart. Keep selection and
+// async work scoped to this particular set of advertisements.
+class Instance {
+  private readonly id = String(++generation);
+  private readonly stop: (() => void)[] = [];
+  private readonly topics = new Map<string, string>();
+  private request?: AbortController;
+  private retry?: ReturnType<typeof setTimeout>;
+  private previous?: { urdf: string; srdf: string };
+  private robot?: SemanticRobot;
+  private issue?: string;
+  private solvers = new Map<string, string>();
+  private seen = new Map<string, number>();
+  private missing = new Map<string, string[]>();
+  private jointStop?: () => void;
+  private expiry: ReturnType<typeof setInterval>;
+
+  constructor(private bridge: Bridge, public endpoints: MoveItEndpoints, private changed: () => void) {
+    const { urdf, srdf, jointStates } = endpoints;
+    this.watch(URDF, urdf);
+    this.watch(SRDF, srdf);
+    this.watchJoints(jointStates);
+    this.expiry = setInterval(() => this.checkJoints(), 500);
+    this.schedule();
+  }
+
+  sync(next: MoveItEndpoints) {
+    if (this.endpoints.jointStates !== next.jointStates) this.watchJoints(next.jointStates);
+    this.endpoints = next;
+  }
+
+  private watch(name: string, channel?: Channel) {
+    if (!channel) return;
+    try {
+      this.stop.push(this.bridge.listen(channel, (message) => {
+        const xml = (message as { data: string }).data;
+        if (this.topics.get(name) === xml) return;
+        this.topics.set(name, xml);
+        this.schedule();
+      }, () => {
+        this.topics.delete(name);
+        this.schedule();
+      }));
+    } catch {
+      // A parameter read can still supply a type-incompatible topic.
+    }
+  }
+
+  private watchJoints(channel?: Channel) {
+    this.jointStop?.();
+    this.seen.clear();
+    this.checkJoints();
+    if (!channel) return;
+    try {
+      this.jointStop = this.bridge.listen(channel, (message) => {
+        const { name, position } = message as { name: string[]; position: number[] };
+        if (name.length !== position.length) return;
+        const now = performance.now();
+        for (const [index, joint] of name.entries()) {
+          if (Number.isFinite(position[index])) this.seen.set(joint, now);
+          else this.seen.delete(joint);
+        }
+      }, () => this.seen.clear());
+    } catch {
+      // Keep the description usable even without decodable joint samples.
+    }
+  }
+
+  private checkJoints() {
+    const cutoff = performance.now() - STALE_MS;
+    for (const [name, stamp] of this.seen) if (stamp < cutoff) this.seen.delete(name);
+    for (const group of this.robot?.groups ?? []) {
+      const missing = group.joints.filter((joint) => !this.seen.has(joint));
+      if (missing.join() === this.missing.get(group.name)?.join()) continue;
+      this.missing.set(group.name, missing);
+      this.changed();
+    }
+  }
+
+  private async parameter(name: string, signal: AbortSignal): Promise<string | undefined> {
+    const { parameters, node } = this.endpoints;
+    const fallback = this.bridge.getSnapshot().info?.capabilities.includes("parameters");
+    if (parameters) {
+      try {
+        const reply = await this.bridge.callService(parameters.id, { names: [name] }, signal) as {
+          values: { type: number; string_value: string }[];
+        };
+        const value = reply.values[0];
+        return value?.type === 4 ? value.string_value.trim() : "";
+      } catch (error) {
+        if (!fallback || signal.aborted) throw error;
+      }
+    }
+    if (!fallback) return undefined;
+    const key = node + "." + name;
+    const values = await this.bridge.getParameters([key], signal);
+    const value = values.find((p) => p.name === key)?.value;
+    return typeof value === "string" ? value.trim() : undefined;
+  }
+
+  private async description(name: string, signal: AbortSignal) {
+    const xml = this.topics.get(name)?.trim();
+    // A state publisher in this namespace may include different links, or
+    // belong to another server. Prefer this provider's own description.
+    if (xml && !this.endpoints.parameters) return xml;
+    try {
+      return await this.parameter(name, signal) || xml;
+    } catch (error) {
+      if (xml) return xml;
+      throw error;
+    }
+  }
+
+  private schedule() {
+    clearTimeout(this.retry);
+    this.request?.abort();
+    // Let transient-local topics arrive first. Read missing parts independently
+    // because some nodes reject an entire GetParameters batch for one unset key.
+    this.retry = setTimeout(() => void this.refresh(), this.topics.size === 2 ? 0 : 100);
+  }
+
+  private async refresh() {
+    const { signal } = this.request = new AbortController();
+    try {
+      const [urdf, srdf] = await Promise.all([this.description(URDF, signal), this.description(SRDF, signal)]);
+      if (signal.aborted) return;
+      if (!urdf || !srdf) throw new Error("Waiting for " + (!urdf ? "URDF" : "SRDF"));
+      if (!this.robot || urdf !== this.previous?.urdf || srdf !== this.previous.srdf) {
+        this.robot = parseDescriptions(urdf, srdf);
+        this.previous = { urdf, srdf };
+        this.solvers.clear();
+        this.missing.clear();
+        this.checkJoints();
+      }
+      this.issue = undefined;
+      const solvers = await Promise.all(this.robot.groups.map(async ({ name }) => {
+        const key = "robot_description_kinematics." + name + ".kinematics_solver";
+        const value = await this.parameter(key, signal).catch(() => undefined);
+        return { name, value };
+      }));
+      if (signal.aborted) return;
+      this.solvers.clear();
+      for (const { name, value } of solvers) if (value !== undefined) this.solvers.set(name, value);
+    } catch (error) {
+      if (signal.aborted) return;
+      this.request.abort();
+      this.issue = errorMessage(error);
+      this.robot = this.previous = undefined;
+    }
+    this.changed();
+    this.retry = setTimeout(() => void this.refresh(), this.robot ? 10000 : 2000);
+  }
+
+  report(models: VisualModel[]): MoveItReport {
+    const { node, namespace, ik, plan, execution, jointStates } = this.endpoints;
+    const robot = this.robot;
+    return {
+      id: this.id, node, namespace, robot: robot?.name,
+      issue: robot ? undefined : this.issue ?? "Reading descriptions…",
+      ik: ik?.name, plan: plan?.name, execution, jointTopic: jointStates?.topic,
+      groups: robot?.groups.map((group) => ({
+        ...group, solver: this.solvers.get(group.name), missingJoints: this.missing.get(group.name) ?? group.joints,
+        ...matchModels(namespace, robot, group, models),
+      })) ?? [],
+    };
+  }
+
+  dispose() {
+    this.request?.abort();
+    clearTimeout(this.retry);
+    clearInterval(this.expiry);
+    this.jointStop?.();
+    this.stop.forEach((unsubscribe) => unsubscribe());
+  }
+}
+
+export class MoveItDiscovery {
+  private instances = new Map<string, Instance>();
+
+  constructor(private bridge: Bridge, private changed: () => void) {}
+
+  sync(state: BridgeState) {
+    const endpoints = discoverMoveIt(state);
+    for (const [node, instance] of this.instances) {
+      const next = endpoints.find((e) => e.node === node);
+      const old = instance.endpoints;
+      if (!next || old.ik?.id !== next.ik?.id || old.plan?.id !== next.plan?.id ||
+          old.parameters?.id !== next.parameters?.id || old.urdf !== next.urdf || old.srdf !== next.srdf) {
+        instance.dispose();
+        this.instances.delete(node);
+      }
+    }
+    for (const next of endpoints) {
+      const current = this.instances.get(next.node);
+      if (current) current.sync(next);
+      else this.instances.set(next.node, new Instance(this.bridge, next, this.changed));
+    }
+  }
+
+  report(models: VisualModel[]) {
+    return [...this.instances.values()].map((instance) => instance.report(models))
+      .sort((a, b) => a.node.localeCompare(b.node));
+  }
+
+  dispose() {
+    for (const instance of this.instances.values()) instance.dispose();
+    this.instances.clear();
+  }
+}

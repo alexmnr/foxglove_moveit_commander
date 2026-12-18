@@ -1,6 +1,7 @@
 import type { PanelExtensionContext, SettingsTreeChildren } from "@foxglove/extension";
-import { useEffect, useState } from "react";
-import { EMPTY_REPORT } from "./models";
+import { useCallback, useEffect, useState } from "react";
+import { EMPTY_REPORT, type SceneReport } from "./models";
+import { moveItSettings, selectMoveIt, type Selection } from "./moveitSettings";
 import { boundedNumber, connectionUrl, DEFAULT_FRAME, DEFAULT_OPACITY, readSettings, VIEW_LIMITS } from "./settings";
 import { useFoxgloveSource } from "./source";
 import { Viewport, type CameraAction } from "./viewport";
@@ -14,6 +15,11 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
   const [settings, setSettings] = useState(() => readSettings(context.initialState));
   const [camera, setCamera] = useState<CameraAction>();
   const [report, setReport] = useState(EMPTY_REPORT);
+  const [selection, setSelection] = useState<Selection>({});
+  const updateReport = useCallback((next: SceneReport) => {
+    setReport(next);
+    setSelection((current) => selectMoveIt(next.moveit, current));
+  }, []);
 
   useEffect(() => { context.saveState(settings); }, [context, settings]);
 
@@ -53,6 +59,7 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
     }
     context.updatePanelSettingsEditor({
       nodes: {
+        moveit: moveItSettings(report.moveit, selection),
         view: {
           label: "View",
           warning: report.tfErrors.join("\n") || undefined,
@@ -104,7 +111,9 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
         const { path, value } = action.payload;
         const [section, key, field] = path;
         const text = typeof value === "string" ? value.trim() : "";
-        if (section === "models" && key === "source") {
+        if (section === "moveit") {
+          setSelection((current) => selectMoveIt(report.moveit, current, key, text));
+        } else if (section === "models" && key === "source") {
           if (available.includes(text)) addModel(text);
         } else if (section === "models" && key) {
           setSettings((s) => ({ ...s, models: s.models.map((m) => {
@@ -128,12 +137,12 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
         }
       },
     });
-  }, [context, settings, report]);
+  }, [context, settings, report, selection]);
 
   return (
     <div className="fgmc" data-theme={source.theme}>
       <Viewport theme={source.theme} settings={settings} url={connectionUrl(source.connection)}
-        camera={camera} report={setReport} />
+        camera={camera} report={updateReport} />
       <div className="fgmc-hint" role="status">
         {!source.connection ? "Connect a Foxglove WebSocket to load models"
           : report.connection !== "connected" ? "Model connection · " + report.connection

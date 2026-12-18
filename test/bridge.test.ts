@@ -17,6 +17,29 @@ function assetReply(id: number, status: number, payload: Uint8Array) {
 afterEach(() => vi.useRealTimers());
 
 describe("bridge", () => {
+  it("cancels only the requested parameter and service calls and ignores their late replies", async () => {
+    const { bridge, socket } = fixture();
+    try {
+      connect(socket);
+      const service = { id: 5, name: "/read", type: "std_srvs/srv/Trigger", requestSchema: "", responseSchema: "bool ok" };
+      socket.receive({ op: "advertiseServices", services: [service] });
+      const controller = new AbortController();
+      const old = bridge.getParameters(["/a.x"], controller.signal);
+      const oldId = socket.lastCommand().id;
+      const call = bridge.callService(service.id, {}, controller.signal);
+      const current = bridge.getParameters(["/b.y"]);
+      const id = socket.lastCommand().id;
+      controller.abort();
+      await expect(old).rejects.toThrow("cancelled");
+      await expect(call).rejects.toThrow("cancelled");
+      socket.receive({ op: "parameterValues", id: oldId, parameters: [] });
+      socket.receive({ op: "parameterValues", id, parameters: [{ name: "/b.y", value: 9 }] });
+      await expect(current).resolves.toEqual([{ name: "/b.y", value: 9 }]);
+    } finally {
+      bridge.stop();
+    }
+  });
+
   it("advertises, updates and withdraws schemas and checks action endpoint exposure", () => {
     const { bridge, socket } = fixture();
     try {

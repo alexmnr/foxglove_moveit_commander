@@ -4,17 +4,82 @@ import { act, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { EMPTY_REPORT, type SceneReport } from "../src/models";
+import type { MoveItReport } from "../src/moveit";
 import { Panel } from "../src/panel";
 import { VIEW_DEFAULTS } from "../src/settings";
 
+let update: (value: SceneReport) => void;
 vi.mock("../src/viewport", () => ({
   Viewport: ({ report }: { report: (value: SceneReport) => void }) => {
     useEffect(() => {
+      update = report;
       report({ ...EMPTY_REPORT, topics: ["/nex10/robot_description", "/ur20/robot_description"] });
     }, [report]);
     return null;
   },
 }));
+
+it("selects a late MoveIt server, maps ambiguous models, and clears obsolete groups, links and instances", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("matchMedia", () => ({ matches: false }));
+  let editor: Immutable<SettingsTree>;
+  const context = {
+    watch: vi.fn(), saveState: vi.fn(),
+    updatePanelSettingsEditor: (tree: Immutable<SettingsTree>) => { editor = tree; },
+  } as unknown as PanelExtensionContext;
+  const root = createRoot(document.createElement("div"));
+  const fields = () => editor.nodes.moveit!.fields!;
+  const select = (field: string, value: string) => act(() => {
+    editor.actionHandler({ action: "update", payload: { path: ["moveit", field], input: "select", value } });
+  });
+  const group = { name: "arm", joints: ["axis"], solver: "kdl", missingJoints: ["axis"],
+    tip: "tool0", links: ["flange", "tool0"], sources: ["/a/robot_description", "/b/robot_description"] };
+  const instance: MoveItReport = {
+    id: "one", node: "/demo/move_group", namespace: "/demo", ik: "/demo/ik", plan: "/demo/plan",
+    groups: [{ ...group, name: "hand", solver: "" }, group, { ...group, name: "other", tip: "flange" }],
+  };
+  const publish = (...moveit: MoveItReport[]) => act(() => update({ ...EMPTY_REPORT, moveit }));
+  try {
+    await act(() => root.render(<Panel context={context} />));
+    expect(fields().robot?.disabled).toBe(true);
+    await publish({ ...instance, plan: undefined });
+    expect(fields().robot?.disabled).toBe(true);
+    await publish(instance);
+    expect(fields().robot?.disabled).toBe(false);
+    await select("robot", "one");
+    expect(fields().group?.value).toBe("arm");
+    expect(fields().link?.value).toBe("tool0");
+    expect(fields().ik?.value).toBe("Available");
+    expect(fields().plan?.value).toBe("Available");
+    expect(fields().joints?.warning).toContain("axis");
+    expect(fields().execution?.value).toBe("Action unavailable");
+    expect(fields().model?.warning).toContain("Choose");
+    await select("model", "/b/robot_description");
+    expect(fields().model?.value).toBe("/b/robot_description");
+    await select("link", "flange");
+    expect(fields().link?.value).toBe("flange");
+    await select("link", "tool0");
+    await select("group", "other");
+    expect(fields().link?.value).toBe("flange");
+    await publish({ ...instance, execution: "/demo/run", groups: [{ ...group,
+      sources: ["/a/robot_description"], automatic: "/a/robot_description", missingJoints: [] }] });
+    expect(fields().group?.value).toBe("arm");
+    expect(fields().link?.value).toBe("tool0");
+    expect(fields().model?.warning).toBeUndefined();
+    expect(fields().model?.value).toBeUndefined();
+    expect(fields().execution?.value).toBe("Action available");
+    await publish({ ...instance, id: "new" });
+    expect(fields().robot?.value).toBeUndefined();
+    expect(fields().group).toBeUndefined();
+    await select("robot", "new");
+    await publish();
+    expect(fields().robot?.disabled).toBe(true);
+    expect(fields().link).toBeUndefined();
+  } finally {
+    await act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
 
 it("keeps the display frame editable when the last character is deleted", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -31,7 +96,7 @@ it("keeps the display frame editable when the last character is deleted", async 
   try {
     await act(() => root.render(<Panel context={context} />));
     const frameValue = () => editor?.nodes.view?.fields?.frame?.value;
-    expect(Object.keys(editor!.nodes)).toEqual(["view", "models"]);
+    expect(Object.keys(editor!.nodes)).toEqual(["moveit", "view", "models"]);
     expect(frameValue()).toBe("world");
 
     for (const value of ["worl", "wor", "wo", "w", "", "/ur20_base_link"]) {

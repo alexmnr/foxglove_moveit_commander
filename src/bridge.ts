@@ -22,6 +22,8 @@ export const LIST_PARAMETERS = "rcl_interfaces/srv/ListParameters";
 const GET_PARAMETERS = "rcl_interfaces/srv/GetParameters";
 
 type Reply = ParameterValues | ServiceCallResponse | FetchAssetResponse;
+type Listener = { receive: (message: unknown) => void; failed: (error: string) => void };
+type Stream = { listeners: Set<Listener>; stop: () => void; last?: unknown };
 type Pending = {
   op: Reply["op"];
   serviceId?: number;
@@ -37,18 +39,31 @@ type Session = {
   awaitingGraph?: boolean;
 };
 
+type Graph = ReadonlyMap<string, readonly string[]>;
+
+function graphChanged(before: Graph | undefined, after: Graph) {
+  return !before || before.size !== after.size ||
+    [...before].some(([name, ids]) => after.get(name)?.join() !== ids.join());
+}
+
 export type BridgeState = Readonly<{
   status: "connecting" | "connected" | "retrying" | "closed";
   detail?: string;
   protocol?: string;
   info?: ServerInfo;
   channels: readonly Channel[];
-  publishedTopics?: ReadonlySet<string>;
+  publishedTopics?: Graph;
+  serviceProviders?: Graph;
   services: readonly Service[];
   includeHidden?: boolean;
 }>;
 
 export const EMPTY_STATE: BridgeState = { status: "closed", channels: [], services: [] };
+
+export function topic(state: BridgeState, name: string, type: string) {
+  if (state.publishedTopics && !state.publishedTopics.has(name)) return undefined;
+  return state.channels.find((c) => c.topic === name && c.schemaName === type);
+}
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -98,6 +113,7 @@ export class Bridge {
   #failures = 0;
   #requestId = 0;
   #pending = new Map<number, Pending>();
+  #streams = new Map<Channel, Stream>();
 
   constructor(
     readonly url: string,
@@ -153,16 +169,26 @@ export class Bridge {
         // A bridge can return an entirely uninitialized graph even while
         // advertising active topics. Keep using those advertisements.
         if (snapshot && !update.publishedTopics.length && !update.subscribedTopics.length &&
-            !update.advertisedServices.length && !update.removedTopics.length) return;
+            !update.advertisedServices.length && !update.removedTopics.length && !update.removedServices?.length) return;
         const previous = this.#state.publishedTopics;
-        const publishedTopics = new Set(snapshot ? [] : previous ?? this.#state.channels.map((c) => c.topic));
+        const publishedTopics = new Map(snapshot ? [] : previous);
+        if (!snapshot && !previous) {
+          for (const channel of this.#state.channels) publishedTopics.set(channel.topic, []);
+        }
         for (const name of update.removedTopics) publishedTopics.delete(name);
         for (const { name, publisherIds } of update.publishedTopics) {
-          if (publisherIds.length) publishedTopics.add(name);
+          if (publisherIds.length) publishedTopics.set(name, publisherIds);
           else publishedTopics.delete(name);
         }
-        if (!previous || previous.size !== publishedTopics.size || [...previous].some((t) => !publishedTopics.has(t))) {
-          this.#update({ ...this.#state, publishedTopics });
+        const providers = this.#state.serviceProviders;
+        const serviceProviders = new Map(snapshot ? [] : providers);
+        for (const name of update.removedServices ?? []) serviceProviders.delete(name);
+        for (const { name, providerIds } of update.advertisedServices) {
+          if (providerIds.length) serviceProviders.set(name, providerIds);
+          else serviceProviders.delete(name);
+        }
+        if (graphChanged(previous, publishedTopics) || graphChanged(providers, serviceProviders)) {
+          this.#update({ ...this.#state, publishedTopics, serviceProviders });
         }
         // Bridge 3.6.3 can leave an advertisement alive for its own subscriber
         // and emit an empty delta on last-publisher loss. Recheck the full graph
@@ -258,28 +284,59 @@ export class Bridge {
     if (channel.encoding !== "cdr" || (channel.schemaEncoding && channel.schemaEncoding !== "ros2msg")) {
       throw new Error("Expected a ROS 2 CDR topic with a ros2msg schema");
     }
-    const reader = new MessageReader(parse(channel.schema, { ros2: true }));
-    const id = session.client.subscribe(channel.id);
-    const handler = (message: MessageData) => {
-      if (message.subscriptionId !== id || this.#session !== session) {
-        return;
-      }
-      try {
-        receive(reader.readMessage(message.data));
-      } catch (error) {
-        failed(errorMessage(error));
-      }
-    };
-    session.client.on("message", handler);
+    // The viewport and MoveIt may need the same transient-local description.
+    // Subscribe once and replay the latest XML to late local consumers.
+    const listener = { receive, failed };
+    let stream = this.#streams.get(channel);
+    if (!stream) {
+      stream = this.#openStream(session, channel);
+      this.#streams.set(channel, stream);
+    }
+    stream.listeners.add(listener);
+    if (stream.last !== undefined) receive(stream.last);
     return () => {
-      session.client.off("message", handler);
-      if (this.#session === session) {
-        session.client.unsubscribe(id);
+      if (stream.listeners.delete(listener) && !stream.listeners.size) {
+        this.#streams.delete(channel);
+        stream.stop();
       }
     };
   }
 
-  async getParameters(names: string[]): Promise<Parameter[]> {
+  #openStream(session: Session, channel: Channel): Stream {
+    const reader = new MessageReader(parse(channel.schema, { ros2: true }));
+    const id = session.client.subscribe(channel.id);
+    const stream: Stream = {
+      listeners: new Set(),
+      stop: () => {
+        session.client.off("message", handler);
+        if (this.#session === session) session.client.unsubscribe(id);
+      },
+    };
+    const handler = (message: MessageData) => {
+      if (message.subscriptionId !== id || this.#session !== session) {
+        return;
+      }
+      let decoded: unknown;
+      try {
+        decoded = reader.readMessage(message.data);
+      } catch (error) {
+        for (const listener of stream.listeners) listener.failed(errorMessage(error));
+        return;
+      }
+      if (channel.schemaName === "std_msgs/msg/String") stream.last = decoded;
+      for (const listener of stream.listeners) {
+        try {
+          listener.receive(decoded);
+        } catch (error) {
+          listener.failed(errorMessage(error));
+        }
+      }
+    };
+    session.client.on("message", handler);
+    return stream;
+  }
+
+  async getParameters(names: string[], signal?: AbortSignal): Promise<Parameter[]> {
     const { client } = this.#ready("parameters");
     return await this.#request("parameterValues", "Parameter read",
       (id) => client.getParameters(names, String(id)),
@@ -288,7 +345,7 @@ export class Bridge {
           throw new Error("Unexpected parameter response");
         }
         return reply.parameters;
-      });
+      }, undefined, signal);
   }
 
   async fetchAsset(uri: string): Promise<Uint8Array> {
@@ -307,7 +364,7 @@ export class Bridge {
       });
   }
 
-  async callService(serviceId: number, request: unknown): Promise<unknown> {
+  async callService(serviceId: number, request: unknown, signal?: AbortSignal): Promise<unknown> {
     const { client, info } = this.#ready("services");
     const service = this.#state.services.find(({ id }) => id === serviceId);
     if (service == undefined) {
@@ -327,7 +384,7 @@ export class Bridge {
           throw new Error("Unexpected service response encoding");
         }
         return reader.readMessage(reply.data);
-      }, serviceId);
+      }, serviceId, signal);
   }
 
   #ready(capability: string): Session {
@@ -347,11 +404,15 @@ export class Bridge {
     send: (id: number) => void,
     decode: (reply: Reply) => T,
     serviceId?: number,
+    signal?: AbortSignal,
   ): Promise<T> {
     const id = ++this.#requestId;
     return new Promise((resolve, reject) => {
+      signal?.throwIfAborted();
+      const abort = () => complete(new Error(label + " cancelled"));
       const complete = (result: Reply | Error) => {
         clearTimeout(timeout);
+        signal?.removeEventListener("abort", abort);
         this.#pending.delete(id);
         try {
           if (result instanceof Error) {
@@ -363,6 +424,7 @@ export class Bridge {
         }
       };
       const timeout = setTimeout(() => complete(new Error(`${label} timed out`)), 8_000);
+      signal?.addEventListener("abort", abort, { once: true });
       this.#pending.set(id, { op, serviceId, complete });
       try {
         send(id);
@@ -417,6 +479,7 @@ export class Bridge {
   #release(reason: Error): void {
     const session = this.#session;
     this.#session = undefined;
+    this.#streams.clear();
     if (session) {
       clearTimeout(session.handshake);
       clearTimeout(session.graphRefresh);

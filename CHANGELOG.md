@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Added MoveIt discovery by service and action type, with graph-based provider tracking.
+- Added native robot, model, planning group and end-effector selectors. Ambiguous model matches require an explicit choice.
+- Added separate IK, planning, joint state and execution diagnostics. Stale joint samples expire, and server loss clears pending reads and selections.
+- Added read-only live checks for the UR20 and NEX10 cell and a late-starting UR5e demo.
+
 ## 0.2.6
 
 - Renamed the extension package to `moveit_commander` under the Alexander Minor publisher.

@@ -1,10 +1,10 @@
 # MoveIt Commander for Foxglove
 
-MoveIt Commander displays multiple live ROS 2 robot and cell descriptions in a Three.js viewport. Phase 2 is read-only. It needs URDF and TF data and works before MoveIt starts. It makes no motion requests.
+MoveIt Commander displays live ROS 2 robots and cell geometry in a Three.js viewport. Phase 3 discovers MoveIt servers and lets you select a robot, planning group and end-effector link. It is read-only. URDF and TF visualization works before MoveIt starts.
 
 ## Build and install
 
-Run `./install.sh` from this directory to install the version in `package.json` directly into Foxglove Desktop. The script enters `ros2_jazzy` if needed, installs the locked npm dependencies, and builds and installs the extension. Use Node.js 24.15+ or 26 in the container. Reopen Foxglove if it is already running.
+Run `./install.sh` from this directory inside `ros2_jazzy` to install the version in `package.json` directly into Foxglove Desktop. The script installs the locked npm dependencies, builds the extension and replaces its previous local version. Use Node.js 24.15+ or 26 in the container. Reopen Foxglove if it is already running.
 
 To run the checks and build a portable `.foxe` archive, use the following commands in `ros2_jazzy`.
 
@@ -28,6 +28,28 @@ Foxglove lists the extension as `moveit_commander` and identifies it internally 
 The source dropdown lists `std_msgs/msg/String` topics ending in `/robot_description`. Publish complete URDF XML with transient-local durability for late subscribers.
 
 The viewport uses the latest TF per child frame. Measured transforms take precedence over URDF fixed origins, including the RGT tools. A disconnected root waits for TF. A missing moving joint hides its branch. Select a reachable display frame to inspect a standalone robot without `world`. The viewport uses `world` while the field is empty.
+
+## Select a MoveIt robot
+
+1. Open **MoveIt → Robot** in the panel settings. Choose a namespace such as `/ur20` or `/nex10`. A server becomes selectable when the bridge exposes its IK and planning services and the panel can read a usable group. Incomplete entries show what is missing.
+2. Check **Model**. The panel matches loaded models by namespace, robot name, links and joints. If more than one source matches equally well, choose the correct one. You can inspect a server before adding its visual model.
+3. Choose **Planning group** and **End-effector link**. The default is the SRDF chain tip, such as `ur20_tool0`. The list also includes rigidly connected links. A group known to lack an IK solver is disabled. If solver parameters are inaccessible, the panel reports **Solver unverified**.
+
+**Joint state** tracks finite positions for the group's active joints on the namespaced `joint_states` topic or, if absent, `/joint_states`. Positions expire after two seconds without a sample. **IK** and **Planning** indicate interface availability. **Execution** reports the action separately and waits for current joint positions. These checks do not send an IK request, plan, test controllers or move hardware.
+
+MoveIt selections last for the live session. Losing the server or disconnecting clears the selection and cancels pending reads. Choose the robot again after it returns. Saved visual models remain in the layout.
+
+### Required MoveIt interfaces
+
+Keep `services` and `connectionGraph` enabled. Discovery uses ROS types and graph providers, so renamed servers and remapped services work when their provider is visible. Without a graph, the panel assumes one `move_group` per namespace.
+
+| Purpose | ROS 2 interface |
+| --- | --- |
+| Descriptions | The provider's `get_parameters` service, `robot_description` and `robot_description_semantic` string topics, or bridge parameter reads |
+| Solver | `robot_description_kinematics.<group>.kinematics_solver` on the MoveIt node |
+| IK and planning | `moveit_msgs/srv/GetPositionIK` and `moveit_msgs/srv/GetMotionPlan` with ROS 2 CDR schemas |
+| Joint positions | `sensor_msgs/msg/JointState` |
+| Execution | `moveit_msgs/action/ExecuteTrajectory` with `send_goal`, `get_result`, `cancel_goal`, `feedback` and `status` under the same `_action` path |
 
 ## View controls
 
@@ -64,15 +86,19 @@ distrobox enter --no-tty --name ros2_jazzy -- zsh -c '
 '
 ```
 
-The target is Foxglove Desktop 3.7.0. Phase 2 was tested in a Chromium WebGL harness with Node.js 26.15, Three.js 0.187.0, urdf-loader 0.13.1, ROS 2 Jazzy and Foxglove Bridge 3.6.3. The active WebSocket source is reported by [Foxglove’s extension API](https://docs.foxglove.dev/docs/extensions/extension-api/type-aliases/RenderState#connection).
+The target is Foxglove Desktop 3.7.0. Phase 3 was tested in a Chromium WebGL harness with Node.js 26.15, Three.js 0.187.0, urdf-loader 0.13.1, ROS 2 Jazzy, MoveIt 2.12.4 and Foxglove Bridge 3.6.3. The active WebSocket source is reported by [Foxglove’s extension API](https://docs.foxglove.dev/docs/extensions/extension-api/type-aliases/RenderState#connection).
 
 ## Verification
 
-For a read-only check against a running UR20, NEX10 and RGT cell, run this in the extension directory inside `ros2_jazzy`. The test compares every URDF link to independently composed TF poses and checks both robots’ parameter descriptions.
+For a read-only check against a running UR20, NEX10 and RGT cell, run this in the extension directory inside `ros2_jazzy`. The tests compare every URDF link to TF and check both MoveIt servers, groups, tips, solver settings, joint positions and action endpoints.
 
 ```zsh
-FOXGLOVE_CELL_URL=ws://127.0.0.1:8765 npm test -- test/cell.live.test.ts
+FOXGLOVE_CELL_URL=ws://127.0.0.1:8765 npm test -- test/cell.live.test.ts test/moveit.live.test.ts
 ```
+
+For the late-start test, use a separate, unused `ROS_DOMAIN_ID` in all demo shells. Start a local bridge on port 18765, `ros2 launch ur_robot_driver ur_rsp.launch.py ur_type:=ur5e robot_ip:=127.0.0.1 use_mock_hardware:=true` and `ros2 run joint_state_publisher joint_state_publisher` in separate shells. Run `FOXGLOVE_DEMO_URL=ws://127.0.0.1:18765 npm test -- test/moveit.live.test.ts`. Follow the prompts to start, stop and restart `ros2 launch ur_moveit_config ur_moveit.launch.py ur_type:=ur5e launch_rviz:=false`. The test expects the stock demo in the root namespace.
+
+For Phase 3 Desktop acceptance, select each arm under **MoveIt**. Check the matching model, six current joints, `<robot>_manipulator` group and `<robot>_tool0` default. Switch to the flange, then change robots and check that the new tip is selected. In the isolated demo, open the panel before launching MoveIt. Check that the robot becomes selectable, disappears on shutdown and returns unselected after restart.
 
 For Desktop acceptance on the RGT test cell, load `/ur20/robot_description`, `/nex10/robot_description`, and `/rgt/robot_description`. Pan, orbit, zoom, focus each robot, reset and resize. Hide one model, save and reopen the layout, and confirm that visibility persists. Select an unknown frame, check that the models wait, then switch back to `world`. On an isolated test domain, start a late description, replace it with a URDF referencing a missing mesh, then stop and restart its publisher. Check that the warning names the asset and that exactly one copy returns. Disconnect and reconnect the source and verify that models reload.
 
