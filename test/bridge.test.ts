@@ -1,46 +1,7 @@
-import { BinaryOpcode, type IWebSocket } from "@foxglove/ws-protocol";
+import { BinaryOpcode } from "@foxglove/ws-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Bridge, CAPABILITIES, PROTOCOLS, canCallCdr, diagnoseBridge } from "../src/bridge";
-
-class FakeSocket implements IWebSocket {
-  binaryType = "";
-  protocol = PROTOCOLS[0] ?? "";
-  onerror: IWebSocket["onerror"];
-  onopen: IWebSocket["onopen"];
-  onclose: IWebSocket["onclose"];
-  onmessage: IWebSocket["onmessage"];
-  sent: (string | ArrayBuffer | ArrayBufferView)[] = [];
-  closed = false;
-
-  send(data: string | ArrayBuffer | ArrayBufferView) { this.sent.push(data); }
-  close() { this.closed = true; }
-  receive(data: object | ArrayBuffer) {
-    this.onmessage?.({ data: data instanceof ArrayBuffer ? data : JSON.stringify(data) });
-  }
-  lastCommand() {
-    const message = this.sent.at(-1);
-    if (typeof message !== "string") {
-      throw new Error("No JSON command sent");
-    }
-    return JSON.parse(message);
-  }
-}
-
-function fixture() {
-  const sockets: FakeSocket[] = [];
-  const bridge = new Bridge("ws://localhost:8765", (_url, protocols) => {
-    expect(protocols).toEqual(["foxglove.sdk.v1", "foxglove.websocket.v1"]);
-    const socket = new FakeSocket();
-    sockets.push(socket);
-    return socket;
-  });
-  bridge.start();
-  return { bridge, sockets, socket: sockets[0]! };
-}
-
-function connect(socket: FakeSocket, capabilities: readonly string[] = CAPABILITIES) {
-  socket.receive({ op: "serverInfo", name: "test", capabilities, supportedEncodings: ["cdr"] });
-}
+import { canCallCdr, diagnoseBridge } from "../src/bridge";
+import { connect, fixture } from "./socket";
 
 function assetReply(id: number, status: number, payload: Uint8Array) {
   const bytes = new Uint8Array(10 + payload.length);

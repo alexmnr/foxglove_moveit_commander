@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.2.6
+
+- Renamed the extension package to `moveit_commander` under the Alexander Minor publisher.
+
+## 0.2.5
+
+- Removed the manual source entry and added a trash icon that removes models directly.
+
+## 0.2.4
+
+- Added grid spacing, axis length, independent grid and axis visibility, and per-model opacity settings.
+
+## 0.2.3
+
+- Moved the model source dropdown back to the settings pane. Selecting a topic adds it immediately.
+
+## 0.2.2
+
+- Added a model source picker in the viewport. Click a suggestion or press Enter to add a source.
+
+## 0.2.1
+
+- Limited model suggestions to topics ending in `/robot_description` and removed the Transforms and Bridge settings sections.
+- Fixed clearing and replacing the display frame. An empty field uses `world` in the viewport.
+
+## 0.2.0
+
+- Added saved models from ROS 2 description topics and node parameters, live TF placement, frame selection, visibility controls and camera focus.
+- Added bridge-backed URDF visuals with materials, textures, STL, COLLADA, OBJ/MTL and glTF including Draco GLBs.
+- Added per-model diagnostics and recovery from late, changed, withdrawn and restarted descriptions. Included a read-only live cell test.
+
 ## 0.1.2
 
 - Restored the native MoveIt Commander panel title and added the ROS 2 command to enable hidden endpoints.

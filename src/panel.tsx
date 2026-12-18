@@ -1,83 +1,152 @@
-import type { PanelExtensionContext } from "@foxglove/extension";
+import type { PanelExtensionContext, SettingsTreeChildren } from "@foxglove/extension";
 import { useEffect, useState } from "react";
-import { DEFAULT_BRIDGE_NODE, isBridgeNode, readBridgeNode } from "./settings";
-import { useFoxgloveSource, useHiddenEndpoints } from "./source";
-import { Viewport } from "./viewport";
+import { EMPTY_REPORT } from "./models";
+import { boundedNumber, connectionUrl, DEFAULT_FRAME, DEFAULT_OPACITY, readSettings, VIEW_LIMITS } from "./settings";
+import { useFoxgloveSource } from "./source";
+import { Viewport, type CameraAction } from "./viewport";
 import "./panel.css";
-
-const hiddenStatusText = {
-  disconnected: "No live WebSocket",
-  checking: "Checking…",
-  enabled: "Enabled",
-  disabled: "Disabled",
-  visible: "Action topics visible",
-  unverified: "Unverified",
-};
 
 const hiddenError = "Hidden ROS 2 action endpoints are disabled.";
 const enableHiddenCommand = "ros2 run foxglove_bridge foxglove_bridge --ros-args -p include_hidden:=true";
 
 export function Panel({ context }: { context: PanelExtensionContext }) {
   const source = useFoxgloveSource(context);
-  const [bridgeNode, setBridgeNode] = useState(() => readBridgeNode(context.initialState));
-  const [nodeDraft, setNodeDraft] = useState(bridgeNode);
-  const [resetCount, setResetCount] = useState(0);
-  const hidden = useHiddenEndpoints(context, source, bridgeNode);
-  const error = hidden === "disabled" ? hiddenError : undefined;
+  const [settings, setSettings] = useState(() => readSettings(context.initialState));
+  const [camera, setCamera] = useState<CameraAction>();
+  const [report, setReport] = useState(EMPTY_REPORT);
+
+  useEffect(() => { context.saveState(settings); }, [context, settings]);
 
   useEffect(() => {
+    const selected = new Set(settings.models.map((model) => model.source));
+    const available = report.topics.filter((topic) => !selected.has(topic));
+    const children: SettingsTreeChildren = {};
+
+    function addModel(name: string) {
+      setSettings((previous) => {
+        if (previous.models.some((model) => model.source === name)) return previous;
+        return { ...previous, models: [...previous.models, { source: name, prefix: "", visible: true, opacity: DEFAULT_OPACITY }] };
+      });
+    }
+
+    for (const model of settings.models) {
+      const status = report.models[model.source];
+      children[model.source] = {
+        label: model.source,
+        icon: "Cube",
+        visible: model.visible,
+        defaultExpansionState: "collapsed",
+        warning: status?.issues.join("\n") || undefined,
+        actions: [
+          { type: "action", id: "focus", label: "Focus on model", tooltip: "Focus on model",
+            display: "inline", icon: "Camera", disabled: !status?.placed },
+          { type: "action", id: "remove", label: "Remove model", tooltip: "Remove model",
+            display: "inline", icon: "Delete", color: "error" },
+        ],
+        fields: {
+          status: { label: "Status", input: "string", readonly: true, value: status?.message ?? report.connection },
+          prefix: { label: "Frame prefix", input: "string", value: model.prefix, placeholder: "None",
+            help: "Prepended literally to each URDF link. Include any trailing slash or underscore." },
+          opacity: { label: "Opacity (%)", input: "number", value: model.opacity, min: 0, max: 100, step: 1 },
+        },
+      };
+    }
     context.updatePanelSettingsEditor({
       nodes: {
         view: {
           label: "View",
+          warning: report.tfErrors.join("\n") || undefined,
           actions: [{ type: "action", id: "reset-camera", label: "Reset camera" }],
-        },
-        bridge: {
-          label: "Bridge",
           fields: {
-            node: {
-              label: "ROS node",
-              input: "string",
-              value: nodeDraft,
-              placeholder: DEFAULT_BRIDGE_NODE,
-              help: "Bridge node name on the current Foxglove data source.",
-              error: isBridgeNode(nodeDraft) ? undefined : "Enter a fully qualified ROS node name.",
+            frame: {
+              label: "Display frame", input: "autocomplete", value: settings.frame,
+              placeholder: DEFAULT_FRAME, items: report.frames,
             },
-            hidden: {
-              label: "Hidden endpoints",
-              input: "string",
-              value: hiddenStatusText[hidden],
-              readonly: true,
-              error: error ? `${error} Run ${enableHiddenCommand}` : undefined,
-              warning: hidden === "unverified"
-                ? "Enable bridge services and allow the bridge node’s get_parameters service to verify include_hidden."
-                : undefined,
+            gridVisible: { label: "Show grid", input: "boolean", value: settings.gridVisible },
+            gridSpacing: {
+              label: "Grid spacing (m)", input: "number", value: settings.gridSpacing,
+              ...VIEW_LIMITS.gridSpacing, step: 0.05, precision: 2,
+            },
+            axesVisible: { label: "Show axes", input: "boolean", value: settings.axesVisible },
+            axesLength: {
+              label: "Axis length (m)", input: "number", value: settings.axesLength,
+              ...VIEW_LIMITS.axesLength, step: 0.1, precision: 2,
             },
           },
         },
+        models: {
+          label: "Models",
+          defaultExpansionState: "expanded",
+          fields: {
+            source: {
+              label: "Add model", input: "select",
+              options: [
+                { label: available.length ? "Choose a source" : "No available description topics", value: undefined, disabled: true },
+                ...available.map((topic) => ({ label: topic, value: topic })),
+              ],
+              disabled: available.length === 0,
+            },
+          },
+          children,
+        },
       },
       actionHandler: (action) => {
-        if (action.action === "perform-node-action" && action.payload.id === "reset-camera") {
-          setResetCount((count) => count + 1);
+        if (action.action === "perform-node-action") {
+          const { id, path } = action.payload;
+          const key = path[1];
+          if (id === "reset-camera") setCamera({});
+          if (id === "focus" && key) setCamera({ focus: key });
+          if (id === "remove" && path[0] === "models" && key) {
+            setSettings((s) => ({ ...s, models: s.models.filter((m) => m.source !== key) }));
+          }
         }
-        if (action.action === "update" && action.payload.path.join(".") === "bridge.node") {
-          const name = typeof action.payload.value === "string" ? action.payload.value.trim() : "";
-          setNodeDraft(name);
-          if (isBridgeNode(name)) {
-            setBridgeNode(name);
-            context.saveState({ bridgeNode: name });
+        if (action.action !== "update") return;
+        const { path, value } = action.payload;
+        const [section, key, field] = path;
+        const text = typeof value === "string" ? value.trim() : "";
+        if (section === "models" && key === "source") {
+          if (available.includes(text)) addModel(text);
+        } else if (section === "models" && key) {
+          setSettings((s) => ({ ...s, models: s.models.map((m) => {
+            if (m.source !== key) return m;
+            if (field === "prefix") return { ...m, prefix: text };
+            if (field === "opacity") return { ...m, opacity: boundedNumber(value, m.opacity, 0, 100) };
+            if ((field === "visible" || field === "visibility") && typeof value === "boolean") {
+              return { ...m, visible: value };
+            }
+            return m;
+          }) }));
+        } else if (section === "view") {
+          if (key === "frame") {
+            setSettings((s) => ({ ...s, frame: typeof value === "string" ? value : "" }));
+          } else if ((key === "gridVisible" || key === "axesVisible") && typeof value === "boolean") {
+            setSettings((s) => ({ ...s, [key]: value }));
+          } else if (key === "gridSpacing" || key === "axesLength") {
+            const { min, max } = VIEW_LIMITS[key];
+            setSettings((s) => ({ ...s, [key]: boundedNumber(value, s[key], min, max) }));
           }
         }
       },
     });
-  }, [context, error, hidden, nodeDraft]);
+  }, [context, settings, report]);
 
   return (
     <div className="fgmc" data-theme={source.theme}>
-      <Viewport theme={source.theme} resetCount={resetCount} />
-      {error && (
+      <Viewport theme={source.theme} settings={settings} url={connectionUrl(source.connection)}
+        camera={camera} report={setReport} />
+      <div className="fgmc-hint" role="status">
+        {!source.connection ? "Connect a Foxglove WebSocket to load models"
+          : report.connection !== "connected" ? "Model connection · " + report.connection
+          : settings.models.map(({ source: name, visible, opacity }) => {
+            const status = report.models[name];
+            if (!visible || opacity === 0 || !status || (status.placed && !status.issues.length)) return null;
+            const issue = status.issues[0] ?? status.message;
+            return <div key={name}>{name} · {issue}</div>;
+          })}
+      </div>
+      {report.includeHidden === false && (
         <div className="fgmc-bridge-error" role="alert">
-          {error} Restart the bridge using this command.
+          {hiddenError} Restart the bridge using this command.
           <code>{enableHiddenCommand}</code>
         </div>
       )}

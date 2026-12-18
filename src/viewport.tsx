@@ -1,14 +1,25 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AxesHelper,
+  Box3,
+  BufferGeometry,
   Color,
-  GridHelper,
+  DirectionalLight,
+  Float32BufferAttribute,
+  HemisphereLight,
+  LineBasicMaterial,
+  LineSegments,
+  Mesh,
   MOUSE,
   PerspectiveCamera,
   Scene,
+  Vector3,
   WebGLRenderer,
 } from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { Bridge } from "./bridge";
+import { EMPTY_REPORT, LiveModels, type SceneReport } from "./models";
+import { VIEW_DEFAULTS, type Settings } from "./settings";
 
 export type Theme = "light" | "dark";
 
@@ -17,28 +28,53 @@ const palettes = {
   dark: { background: 0x15191d, grid: 0x344b5c, major: 0x4d728e },
 };
 
+// Keep grid segments short. A long line crossing the camera plane can
+// disappear entirely on some WebGL renderers when focusing on a small tool.
+function groundGridGeometry(spacing: number) {
+  const positions: number[] = [];
+  const count = Math.floor(10 / spacing);
+  for (let line = -count; line <= count; line++) {
+    const i = line * spacing;
+    for (let j = -10; j < 10; j += 0.5) {
+      positions.push(i, j, 0, i, j + 0.5, 0, j, i, 0, j + 0.5, i, 0);
+    }
+  }
+  const geometry = new BufferGeometry();
+  geometry.setAttribute("position", new Float32BufferAttribute(positions, 3));
+  return geometry;
+}
+
+function groundGrid(spacing: number, z: number) {
+  const lines = new LineSegments(groundGridGeometry(spacing), new LineBasicMaterial({ toneMapped: false }));
+  lines.position.z = z;
+  return lines;
+}
+
 function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => void) {
   const renderer = new WebGLRenderer({ antialias: true });
   const scene = new Scene();
+  const sky = new HemisphereLight(0xffffff, 0xabb9cc, 1.8);
+  sky.position.set(0, 0, 1);
+  const sun = new DirectionalLight(0xffffff, 2.2);
+  sun.position.set(4, -4, 7);
+  scene.add(sky, sun);
   const camera = new PerspectiveCamera(43, 1, 0.03, 200);
   camera.up.set(0, 0, 1);
-  camera.position.set(5, -7, 5.5);
+  camera.position.set(3.4, -2.8, 2.7);
 
-  const grid = new GridHelper(20, 40, 0xffffff, 0xffffff);
-  grid.rotation.x = Math.PI / 2;
-  grid.position.z = -0.01;
+  let gridSpacing = VIEW_DEFAULTS.gridSpacing;
+  const grid = groundGrid(gridSpacing, -0.01);
   scene.add(grid);
-  const majorGrid = new GridHelper(20, 10, 0xffffff, 0xffffff);
-  majorGrid.rotation.x = Math.PI / 2;
-  majorGrid.position.z = -0.004;
+  const majorGrid = groundGrid(gridSpacing * 4, -0.004);
   scene.add(majorGrid);
 
-  const axes = new AxesHelper(0.9);
+  const axes = new AxesHelper(1);
+  axes.scale.setScalar(VIEW_DEFAULTS.axesLength);
   axes.setColors(new Color(0xf46f76), new Color(0x49d891), new Color(0x58a7ff));
   scene.add(axes);
 
   const canvas = renderer.domElement;
-  canvas.setAttribute("aria-label", "3D viewport with XY grid and XYZ axes");
+  canvas.setAttribute("aria-label", "3D model viewport");
   canvas.setAttribute("role", "img");
   host.appendChild(canvas);
 
@@ -47,13 +83,19 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
   controls.screenSpacePanning = false;
   controls.minDistance = 0.15;
   controls.maxDistance = 60;
+  controls.target.set(0, 0, 0.45);
+  controls.update();
+  controls.saveState();
 
   let frame: number | undefined;
+  let models: LiveModels | undefined;
+  let bridge: Bridge | undefined;
   let lost = false;
   function render() {
     if (frame === undefined && !lost) {
       frame = requestAnimationFrame(() => {
         frame = undefined;
+        models?.update();
         renderer.render(scene, camera);
       });
     }
@@ -95,6 +137,34 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
   resize();
 
   return {
+    configure(url: string | undefined, settings: Settings, report: (value: SceneReport) => void) {
+      if (gridSpacing !== settings.gridSpacing) {
+        gridSpacing = settings.gridSpacing;
+        grid.geometry.dispose();
+        majorGrid.geometry.dispose();
+        grid.geometry = groundGridGeometry(gridSpacing);
+        majorGrid.geometry = groundGridGeometry(gridSpacing * 4);
+      }
+      grid.visible = majorGrid.visible = settings.gridVisible;
+      axes.visible = settings.axesVisible;
+      axes.scale.setScalar(settings.axesLength);
+      render();
+
+      if (url === bridge?.url) {
+        models?.sync(settings);
+        return;
+      }
+      models?.dispose();
+      bridge?.stop();
+      models = undefined;
+      bridge = undefined;
+      report(EMPTY_REPORT);
+      if (url) {
+        bridge = new Bridge(url);
+        models = new LiveModels(bridge, settings, scene, render, report);
+        bridge.start();
+      }
+    },
     applyTheme(theme: Theme) {
       const palette = palettes[theme];
       scene.background = new Color(palette.background);
@@ -105,7 +175,26 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
     reset() {
       controls.reset();
     },
+    focus(source: string) {
+      const robot = models?.robot(source);
+      if (!robot?.visible) return;
+      const bounds = new Box3();
+      robot.updateMatrixWorld(true);
+      robot.traverseVisible((node) => {
+        if (node instanceof Mesh) bounds.expandByObject(node);
+      });
+      if (bounds.isEmpty()) return;
+      const direction = camera.position.clone().sub(controls.target).normalize();
+      const fov = camera.fov * Math.PI / 360;
+      const angle = Math.min(fov, Math.atan(Math.tan(fov) * camera.aspect));
+      const distance = bounds.getSize(new Vector3()).length() * 0.55 / Math.sin(angle);
+      bounds.getCenter(controls.target);
+      camera.position.copy(controls.target).addScaledVector(direction, distance);
+      controls.update();
+    },
     dispose() {
+      models?.dispose();
+      bridge?.stop();
       if (frame !== undefined) {
         cancelAnimationFrame(frame);
       }
@@ -115,8 +204,10 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
       controls.dispose();
       canvas.removeEventListener("webglcontextlost", contextLost);
       canvas.removeEventListener("webglcontextrestored", contextRestored);
-      grid.dispose();
-      majorGrid.dispose();
+      for (const lines of [grid, majorGrid]) {
+        lines.geometry.dispose();
+        lines.material.dispose();
+      }
       axes.dispose();
       renderer.dispose();
       renderer.forceContextLoss();
@@ -125,7 +216,15 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
   };
 }
 
-export function Viewport({ theme, resetCount }: { theme: Theme; resetCount: number }) {
+export type CameraAction = { focus?: string };
+
+export function Viewport({ theme, settings, url, camera, report }: {
+  theme: Theme;
+  settings: Settings;
+  url?: string;
+  camera?: CameraAction;
+  report: (value: SceneReport) => void;
+}) {
   const host = useRef<HTMLDivElement>(null);
   const scene = useRef<ReturnType<typeof mountScene>>();
   const [error, setError] = useState<string>();
@@ -138,6 +237,7 @@ export function Viewport({ theme, resetCount }: { theme: Theme; resetCount: numb
       scene.current = mounted;
       return () => {
         mounted.dispose();
+        scene.current = undefined;
       };
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -148,8 +248,12 @@ export function Viewport({ theme, resetCount }: { theme: Theme; resetCount: numb
     scene.current?.applyTheme(theme);
   }, [theme]);
   useEffect(() => {
-    scene.current?.reset();
-  }, [resetCount]);
+    scene.current?.configure(url, settings, report);
+  }, [url, settings, report]);
+  useEffect(() => {
+    if (camera?.focus) scene.current?.focus(camera.focus);
+    else if (camera) scene.current?.reset();
+  }, [camera]);
 
   return (
     <>

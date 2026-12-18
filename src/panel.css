@@ -53,3 +53,25 @@
 .fgmc-bridge-error { bottom: 10px; pointer-events: auto; user-select: text; }
 .fgmc-bridge-error code { display: block; margin-top: 3px; }
 .fgmc-scene-error { top: 10px; }
+
+.fgmc-hint {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  right: 12px;
+  pointer-events: none;
+  color: #b7c6d1;
+  font-size: 12px;
+}
+
+.fgmc[data-theme="light"] .fgmc-hint { color: #405767; }
+
+.fgmc-hint > div {
+  margin-bottom: 3px;
+  max-width: 100%;
+  width: fit-content;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--fgmc-background);
+}

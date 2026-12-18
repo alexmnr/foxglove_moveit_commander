@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { readBridgeNode } from "../src/settings";
-import { readIncludeHidden } from "../src/source";
+import { readIncludeHidden } from "../src/bridge";
+import { readSettings, VIEW_DEFAULTS } from "../src/settings";
 
 describe("active Foxglove source", () => {
   it.each([true, false])("reads a boolean include_hidden value of %s", (enabled) => {
@@ -13,9 +13,9 @@ describe("active Foxglove source", () => {
     expect(readIncludeHidden({ values: [{ type: 0, bool_value: false }] })).toBeUndefined();
   });
 
-  it("accepts a saved bridge node and uses the default for older layouts", () => {
-    expect(readBridgeNode({ bridgeNode: "/cell/foxglove_bridge" })).toBe("/cell/foxglove_bridge");
-    expect(readBridgeNode({ bridgeUrl: "ws://test:8765" })).toBe("/foxglove_bridge");
-    expect(readBridgeNode({ bridgeNode: "/cell//foxglove_bridge" })).toBe("/foxglove_bridge");
+  it("restores a cleared display frame and ignores obsolete settings", () => {
+    expect(readSettings({ frame: "", bridgeNode: "/cell/foxglove_bridge", tf: "/cell/tf", tfStatic: "/cell/tf_static" }))
+      .toEqual({ frame: "", ...VIEW_DEFAULTS, models: [] });
+    expect(readSettings({}).frame).toBe("world");
   });
 });

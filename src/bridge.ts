@@ -5,8 +5,10 @@ import {
   FetchAssetStatus,
   FoxgloveClient,
   type Channel,
+  type ConnectionGraphUpdate,
   type FetchAssetResponse,
   type IWebSocket,
+  type MessageData,
   type Parameter,
   type ParameterValues,
   type ServerInfo,
@@ -31,6 +33,8 @@ type Session = {
   handshake: ReturnType<typeof setTimeout>;
   info?: ServerInfo;
   hiddenProbe?: number;
+  graphRefresh?: ReturnType<typeof setTimeout>;
+  awaitingGraph?: boolean;
 };
 
 export type BridgeState = Readonly<{
@@ -39,6 +43,7 @@ export type BridgeState = Readonly<{
   protocol?: string;
   info?: ServerInfo;
   channels: readonly Channel[];
+  publishedTopics?: ReadonlySet<string>;
   services: readonly Service[];
   includeHidden?: boolean;
 }>;
@@ -47,6 +52,13 @@ export const EMPTY_STATE: BridgeState = { status: "closed", channels: [], servic
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+export function readIncludeHidden(response: unknown): boolean | undefined {
+  const reply = response as { values?: { type?: number; bool_value?: boolean }[] } | undefined;
+  const value = reply?.values?.[0];
+  // rcl_interfaces/msg/ParameterType.PARAMETER_BOOL
+  return value?.type === 1 && typeof value.bool_value === "boolean" ? value.bool_value : undefined;
 }
 
 export function serviceSchemas(service: Service) {
@@ -129,11 +141,50 @@ export class Bridge {
         this.#failures = 0;
         session.info = info;
         this.#update({ ...this.#state, status: "connected", info, protocol: socket.protocol, detail: undefined });
+        if (info.capabilities.includes("connectionGraph")) {
+          session.awaitingGraph = true;
+          client.subscribeConnectionGraph();
+        }
         this.#checkHidden(session);
+      }));
+      client.on("connectionGraphUpdate", active<ConnectionGraphUpdate>((update) => {
+        const snapshot = session.awaitingGraph;
+        session.awaitingGraph = false;
+        // A bridge can return an entirely uninitialized graph even while
+        // advertising active topics. Keep using those advertisements.
+        if (snapshot && !update.publishedTopics.length && !update.subscribedTopics.length &&
+            !update.advertisedServices.length && !update.removedTopics.length) return;
+        const previous = this.#state.publishedTopics;
+        const publishedTopics = new Set(snapshot ? [] : previous ?? this.#state.channels.map((c) => c.topic));
+        for (const name of update.removedTopics) publishedTopics.delete(name);
+        for (const { name, publisherIds } of update.publishedTopics) {
+          if (publisherIds.length) publishedTopics.add(name);
+          else publishedTopics.delete(name);
+        }
+        if (!previous || previous.size !== publishedTopics.size || [...previous].some((t) => !publishedTopics.has(t))) {
+          this.#update({ ...this.#state, publishedTopics });
+        }
+        // Bridge 3.6.3 can leave an advertisement alive for its own subscriber
+        // and emit an empty delta on last-publisher loss. Recheck the full graph
+        // after bursts of changes, without polling a stationary ROS graph.
+        if (!snapshot && session.graphRefresh === undefined) {
+          session.graphRefresh = setTimeout(() => {
+            session.graphRefresh = undefined;
+            session.awaitingGraph = true;
+            client.unsubscribeConnectionGraph();
+            client.subscribeConnectionGraph();
+          }, 500);
+        }
       }));
       client.on("advertise", active<Channel[]>((channels) => {
         const byId = new Map(this.#state.channels.map((channel) => [channel.id, channel]));
         for (const channel of channels) {
+          // A repeated advertisement is not a restart. Preserve the binding
+          // so an in-progress mesh load and its subscription stay intact.
+          const old = byId.get(channel.id);
+          if (old && old.topic === channel.topic && old.schemaName === channel.schemaName &&
+              old.encoding === channel.encoding && old.schemaEncoding === channel.schemaEncoding &&
+              old.schema === channel.schema) continue;
           byId.set(channel.id, channel);
         }
         this.#update({ ...this.#state, channels: [...byId.values()] });
@@ -195,6 +246,37 @@ export class Bridge {
     this.#failures = 0;
     this.#release(new Error("Bridge connection stopped"));
     this.#update(EMPTY_STATE);
+  }
+
+  // Subscriptions belong to one advertisement in one connection. The scene
+  // reconciles them by topic when the bridge replaces a channel or reconnects.
+  listen(channel: Channel, receive: (message: unknown) => void, failed: (error: string) => void) {
+    const session = this.#session;
+    if (!session?.info || !this.#state.channels.includes(channel)) {
+      throw new Error("Topic is no longer advertised");
+    }
+    if (channel.encoding !== "cdr" || (channel.schemaEncoding && channel.schemaEncoding !== "ros2msg")) {
+      throw new Error("Expected a ROS 2 CDR topic with a ros2msg schema");
+    }
+    const reader = new MessageReader(parse(channel.schema, { ros2: true }));
+    const id = session.client.subscribe(channel.id);
+    const handler = (message: MessageData) => {
+      if (message.subscriptionId !== id || this.#session !== session) {
+        return;
+      }
+      try {
+        receive(reader.readMessage(message.data));
+      } catch (error) {
+        failed(errorMessage(error));
+      }
+    };
+    session.client.on("message", handler);
+    return () => {
+      session.client.off("message", handler);
+      if (this.#session === session) {
+        session.client.unsubscribe(id);
+      }
+    };
   }
 
   async getParameters(names: string[]): Promise<Parameter[]> {
@@ -315,10 +397,9 @@ export class Bridge {
     }
     session.hiddenProbe = service.id;
     void this.callService(service.id, { names: ["include_hidden"] }).then((reply) => {
-      const { values } = reply as { values?: { type: number; bool_value: boolean }[] };
-      const value = values?.[0];
-      if (this.#session === session && session.hiddenProbe === service.id && value?.type === 1) {
-        this.#update({ ...this.#state, includeHidden: value.bool_value });
+      const includeHidden = readIncludeHidden(reply);
+      if (this.#session === session && session.hiddenProbe === service.id && includeHidden !== undefined) {
+        this.#update({ ...this.#state, includeHidden });
       }
     }).catch(() => {
       // Action advertisements remain a usable check even if the node is renamed
@@ -338,6 +419,7 @@ export class Bridge {
     this.#session = undefined;
     if (session) {
       clearTimeout(session.handshake);
+      clearTimeout(session.graphRefresh);
       session.socket.onerror = null;
       session.socket.onopen = null;
       session.socket.onmessage = null;
