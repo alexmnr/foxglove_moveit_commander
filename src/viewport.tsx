@@ -102,7 +102,7 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
       frame = requestAnimationFrame(() => {
         frame = undefined;
         models?.update();
-        if (models && goal) goal.observe(models.measure(model, goal.link));
+        if (models && goal) goal.observe(models.measure(model, goal.link, goal.tip));
         gizmo.update(models && goal);
         renderer.render(scene, camera);
       });

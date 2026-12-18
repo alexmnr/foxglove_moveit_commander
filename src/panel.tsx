@@ -20,13 +20,14 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
   const [report, setReport] = useState(EMPTY_REPORT);
   const [selection, setSelection] = useState<Selection>({});
   const { id, group, link } = selection;
-  const model = selection.model ?? report.moveit.find((entry) => entry.id === id)
-    ?.groups.find((entry) => entry.name === group)?.automatic;
+  const selectedGroup = report.moveit.find((entry) => entry.id === id)?.groups.find((entry) => entry.name === group);
+  const model = selection.model ?? selectedGroup?.automatic;
+  const tip = selectedGroup?.tip ?? link;
   const prefix = settings.models.find((entry) => entry.source === model)?.prefix;
   const frame = frameName(settings.frame) || DEFAULT_FRAME;
   const [revision, refreshGoal] = useReducer((n: number) => n + 1, 0);
-  const goal = useMemo(() => link ? new GoalSession(link, frame, refreshGoal) : undefined,
-    [id, group, link, model, prefix, frame]);
+  const goal = useMemo(() => link && tip ? new GoalSession(link, frame, refreshGoal, tip) : undefined,
+    [id, group, link, tip, model, prefix, frame]);
   const updateReport = useCallback((next: SceneReport) => {
     setReport(next);
     setSelection((current) => selectMoveIt(next.moveit, current));
@@ -125,7 +126,7 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
         const [section, key, field] = path;
         const text = typeof value === "string" ? value.trim() : "";
         if (section === "goal" && key) {
-          goal?.edit(key, value);
+          goal?.edit(field ?? key, value);
         } else if (section === "moveit") {
           setSelection((current) => selectMoveIt(report.moveit, current, key, text));
         } else if (section === "models" && key === "source") {

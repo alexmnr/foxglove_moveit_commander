@@ -201,6 +201,55 @@ it("discovers late topics and replaces, withdraws, and restores exactly one sele
   }
 });
 
+it("resolves tool0 descendants for a selected flange and updates them when the tool changes parent", async () => {
+  const { bridge, socket } = fixture();
+  connect(socket);
+  const receive = new Map<string, (message: unknown) => void>();
+  const listen = bridge.listen.bind(bridge);
+  vi.spyOn(bridge, "listen").mockImplementation((stream, handler, failed) => {
+    if (!stream.topic.startsWith("/tf")) return listen(stream, handler, failed);
+    receive.set(stream.topic, handler);
+    return () => receive.delete(stream.topic);
+  });
+  const models = new LiveModels(bridge, readSettings({ models: [{ source, prefix: "arm_" }] }),
+    new Scene(), vi.fn(), vi.fn());
+  try {
+    socket.receive({ op: "advertise", channels: [
+      channel,
+      { ...channel, id: 9, topic: "/tf", schemaName: "tf2_msgs/msg/TFMessage" },
+      { ...channel, id: 10, topic: "/tf_static", schemaName: "tf2_msgs/msg/TFMessage" },
+    ] });
+    socket.receive(description(socket.lastCommand().subscriptions[0].id,
+      '<robot name="arm"><link name="base"/><link name="flange"/><link name="tool0"/>' +
+      '<joint name="wrist" type="continuous"><parent link="base"/><child link="flange"/></joint>' +
+      '<joint name="adapter" type="fixed"><parent link="flange"/><child link="tool0"/></joint></robot>'));
+    await vi.waitFor(() => expect(models.robot(source)).toBeDefined());
+    receive.get("/tf_static")!({ transforms: [
+      tf("world", "arm_base", 1, Math.PI / 2), tf("arm_flange", "arm_tool0", 0.3),
+      tf("arm_tool0", "connector", 0.1), tf("world", "tray", 2),
+      tf("isolated", "unrelated", 0),
+    ] });
+    receive.get("/tf")!({ transforms: [
+      tf("arm_base", "arm_flange", 2), tf("connector", "tool", 0), tf("tool", "probe", 0.2),
+    ] });
+    models.update();
+    const attached = models.measure(source, "flange", "tool0");
+    expect(new Vector3().setFromMatrixPosition(attached.current!).distanceTo(new Vector3(1, 2, 0))).toBeLessThan(1e-8);
+    expect(attached.descendants.has("arm_tool0")).toBe(true);
+    expect(new Vector3().setFromMatrixPosition(attached.descendants.get("probe")!).x).toBeCloseTo(0.6);
+    expect(attached.references.has("tray")).toBe(true);
+    expect(attached.references.has("unrelated")).toBe(false);
+
+    receive.get("/tf")!({ transforms: [tf("tray", "tool", 0)] });
+    const returned = models.measure(source, "flange", "tool0");
+    expect([...returned.descendants.keys()]).toEqual(["arm_tool0", "connector"]);
+    expect(returned.references.has("probe")).toBe(true);
+  } finally {
+    models.dispose();
+    bridge.stop();
+  }
+});
+
 it("ignores a late mesh reply after a newer description has loaded", async () => {
   const { bridge, socket } = fixture();
   connect(socket);

@@ -3,7 +3,7 @@
   "displayName": "moveit_commander",
   "description": "Visualize live ROS 2 robots and edit six-axis MoveIt goals in Foxglove",
   "publisher": "Alexander Minor",
-  "version": "0.4.1",
+  "version": "0.4.4",
   "license": "BSD-3-Clause",
   "main": "./dist/extension.js",
   "files": [

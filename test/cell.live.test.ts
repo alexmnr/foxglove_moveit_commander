@@ -3,7 +3,7 @@ import { Quaternion, Vector3 } from "three";
 import URDFLoader from "urdf-loader";
 import { expect, it, vi } from "vitest";
 import { Bridge } from "../src/bridge";
-import { GoalSession } from "../src/goal";
+import { GoalSession, poseMatrix } from "../src/goal";
 import { discoverTopics } from "../src/models";
 import { MeasuredRobot, TransformTree, type Transform } from "../src/transforms";
 
@@ -78,7 +78,9 @@ it.skipIf(!url)("places the live cell's URDF links at their TF poses using read-
       const hook = name + "_tc_hook";
       const resolve = tree.resolve("world");
       const current = resolve(link)!;
-      const sample = { current, descendants: tree.fixedDescendants(link) };
+      const base = name + "_base_link";
+      const basePose = resolve(base)!;
+      const sample = { current, descendants: tree.descendants(link), references: new Map([[base, basePose]]) };
       const goal = new GoalSession(link, "world", vi.fn());
       goal.observe(sample);
       expect(goal.frames).toContain(hook);
@@ -95,6 +97,9 @@ it.skipIf(!url)("places the live cell's URDF links at their TF poses using read-
       const hookInLink = current.clone().invert().multiply(expected);
       const reconstructed = linkGoal.multiply(hookInLink);
       goal.pose!.elements.forEach((value, i) => expect(reconstructed.elements[i]).toBeCloseTo(value, 8));
+      goal.edit("reference", base);
+      const restored = basePose.clone().multiply(poseMatrix(goal.values!));
+      goal.pose!.elements.forEach((value, i) => expect(restored.elements[i]).toBeCloseTo(value, 8));
 
       const node = "/" + name + "/robot_state_publisher";
       const service = bridge.getSnapshot().services.find((s) => s.name === node + "/get_parameters")!;

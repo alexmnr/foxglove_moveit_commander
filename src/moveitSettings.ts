@@ -80,22 +80,34 @@ export function moveItSettings(instances: MoveItReport[], selection: Selection):
     options: group.links.map((link) => ({ label: link, value: link })),
     help: "The default is " + group.tip + ". Other links are rigidly connected to the end of the group.",
   };
-  fields.joints = {
-    label: "Joint state", input: "string", readonly: true,
-    value: missingJoints.length ? "Waiting for " + missingJoints.length + " of " + group.joints.length : "Current",
-    warning: missingJoints.length ? "Missing or stale positions for " + missingJoints.join(", ") : undefined,
-    help: instance.jointTopic ?? "Waiting for a sensor_msgs/JointState publisher.",
-  };
-  fields.ik = {
-    label: "IK", input: "string", readonly: true, value: solver ? "Available" : "Solver unverified",
-    help: [instance.ik, solver].filter(Boolean).join("\n"),
-  };
-  fields.plan = { label: "Planning", input: "string", readonly: true, value: "Available", help: instance.plan };
-  fields.execution = {
-    label: "Execution", input: "string", readonly: true,
-    value: !instance.execution ? "Action unavailable" : missingJoints.length ? "Waiting for joints" : "Action available",
-    help: instance.execution ? instance.execution + " endpoints are advertised. Controller health is not checked." :
-      "Requires all five ExecuteTrajectory endpoints and include_hidden on the bridge.",
+  const waitingForJoints = missingJoints.length > 0;
+  node.children = {
+    status: {
+      label: "Status",
+      defaultExpansionState: "expanded",
+      children: {
+        joints: {
+          label: waitingForJoints ? `Joint state · Waiting for ${missingJoints.length} of ${group.joints.length}` :
+            "Joint state · Current",
+          icon: waitingForJoints ? "Clock" : "Check",
+          warning: waitingForJoints ? "Missing or stale positions for " + missingJoints.join(", ") : undefined,
+          help: instance.jointTopic ?? "Waiting for a sensor_msgs/JointState publisher.",
+        },
+        ik: {
+          label: solver ? "IK · Available" : "IK · Solver unverified",
+          icon: solver ? "Check" : "Flag",
+          help: [instance.ik, solver].filter(Boolean).join("\n"),
+        },
+        plan: { label: "Planning · Available", icon: "Check", help: instance.plan },
+        execution: {
+          label: !instance.execution ? "Execution · Action unavailable" :
+            waitingForJoints ? "Execution · Waiting for joints" : "Execution · Action available",
+          icon: !instance.execution ? "Clear" : waitingForJoints ? "Clock" : "Check",
+          help: instance.execution ? instance.execution + " endpoints are advertised. Controller health is not checked." :
+            "Requires all five ExecuteTrajectory endpoints and include_hidden on the bridge.",
+        },
+      },
+    },
   };
   return node;
 }

@@ -5,8 +5,10 @@ export type Coordinates = { xyz: Triple; rpy: Triple };
 export type Measurement = {
   current?: Matrix4;
   descendants: Map<string, Matrix4>;
+  references: Map<string, Matrix4>;
   issue?: string;
 };
+const identity = new Matrix4();
 
 // ROS fixed-axis roll, pitch, yaw compose as Rz(yaw) Ry(pitch) Rx(roll).
 export function poseMatrix({ xyz, rpy: [r, p, y] }: Coordinates) {
@@ -37,33 +39,62 @@ export class GoalSession {
   tcp = "link";
   offset: Coordinates = { xyz: [0, 0, 0], rpy: [0, 0, 0] };
   frames: string[] = [];
+  reference: string;
   issue?: string;
   pose?: Matrix4;
   values?: Coordinates;
   private linkToTcp?: Matrix4;
+  private references = new Map<string, Matrix4>();
+  private displayFromReference?: Matrix4 = identity;
 
-  constructor(readonly link: string, readonly frame: string, private changed: () => void) {}
+  constructor(readonly link: string, readonly frame: string, private changed: () => void, readonly tip = link) {
+    this.reference = frame;
+  }
+
+  get referenceFrames() {
+    return [...this.references.keys()].sort();
+  }
+
+  get referenceAvailable() {
+    return this.displayFromReference !== undefined;
+  }
 
   get linkPose() {
     // Both requested poses are expressed in the display frame.
     return this.pose && this.linkToTcp && this.pose.clone().multiply(this.linkToTcp.clone().invert());
   }
 
-  observe({ current, descendants, issue }: Measurement) {
+  private readPose(pose?: Matrix4) {
+    if (!pose || !this.displayFromReference) return undefined;
+    return coordinates(this.displayFromReference.clone().invert().multiply(pose));
+  }
+
+  observe({ current, descendants, references, issue }: Measurement) {
     const frames = [...descendants.keys()].sort();
-    const offset = this.tcp === "link" ? new Matrix4() :
+    const offset = this.tcp === "link" ? identity :
       this.tcp === "offset" ? poseMatrix(this.offset) : descendants.get(this.tcp.slice(3));
-    if (!issue && !offset) issue = "Waiting for a fixed TF path to " + this.tcp.slice(3);
+    if (!issue && !offset) issue = this.tcp.slice(3) + " is no longer under " + this.tip + " in TF.";
+    const reference = this.reference === this.frame ? identity : references.get(this.reference);
+    const referenceMoved = reference ? !this.displayFromReference?.equals(reference) : this.referenceAvailable;
     const changed = this.issue !== issue || frames.length !== this.frames.length ||
-      frames.some((name, i) => name !== this.frames[i]);
+      frames.some((name, i) => name !== this.frames[i]) || references.size !== this.references.size ||
+      [...references.keys()].some((name) => !this.references.has(name));
+    this.references = references;
+    this.displayFromReference = reference;
     this.frames = frames;
     this.issue = issue;
     if (!current || !offset || issue) {
-      if (this.pose || changed) this.reset();
-    } else if (!this.pose || !this.linkToTcp?.equals(offset)) {
-      this.linkToTcp = offset;
+      if (this.pose || changed || referenceMoved) this.reset();
+      return;
+    }
+    const offsetMoved = !this.linkToTcp?.equals(offset);
+    this.linkToTcp = offset;
+    if (!this.pose) {
       this.setPose(current.clone().multiply(offset));
-    } else if (changed) {
+    } else if (changed || referenceMoved || offsetMoved) {
+      // A moving reference or attached TCP updates the numeric conversion.
+      // The requested TCP pose stays where the user placed it in the viewport.
+      if (referenceMoved) this.values = this.readPose(this.pose);
       this.changed();
     }
   }
@@ -74,7 +105,7 @@ export class GoalSession {
     this.changed();
   }
 
-  setPose(pose: Matrix4, values = coordinates(pose)) {
+  setPose(pose: Matrix4, values = this.readPose(pose)) {
     if (!pose.elements.every(Number.isFinite)) return;
     this.pose = pose;
     this.values = values;
@@ -89,10 +120,18 @@ export class GoalSession {
     } else if ((field === "offsetXYZ" || field === "offsetRPY") && this.tcp === "offset" && triple(value)) {
       this.offset = { ...this.offset, [field === "offsetXYZ" ? "xyz" : "rpy"]: value };
       this.reset();
-    } else if ((field === "xyz" || field === "rpy") && this.values && triple(value)) {
+    } else if (field === "reference" && typeof value === "string" && value !== this.reference &&
+        (value === this.frame || this.references.has(value))) {
+      this.reference = value;
+      this.displayFromReference = value === this.frame ? identity : this.references.get(value);
+      this.values = this.readPose(this.pose);
+      this.changed();
+    } else if ((field === "xyz" || field === "rpy") && this.values && this.pose && this.displayFromReference && triple(value)) {
       const values = { ...this.values, [field]: value };
       // Preserve the user's Euler representation, including at pitch ±90°.
-      const pose = field === "xyz" ? this.pose!.clone().setPosition(...value) : poseMatrix(values);
+      const pose = field === "xyz"
+        ? this.pose.clone().setPosition(new Vector3(...value).applyMatrix4(this.displayFromReference))
+        : this.displayFromReference.clone().multiply(poseMatrix(values));
       this.setPose(pose, values);
     } else if (field === "axes" && (value === "display" || value === "tool")) {
       this.axes = value;

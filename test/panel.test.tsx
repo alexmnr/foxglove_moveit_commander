@@ -29,6 +29,7 @@ it("selects a late MoveIt server, maps ambiguous models, and clears obsolete gro
   } as unknown as PanelExtensionContext;
   const root = createRoot(document.createElement("div"));
   const fields = () => editor.nodes.moveit!.fields!;
+  const status = () => editor.nodes.moveit!.children?.status?.children;
   const select = (field: string, value: string) => act(() => {
     editor.actionHandler({ action: "update", payload: { path: ["moveit", field], input: "select", value } });
   });
@@ -42,34 +43,50 @@ it("selects a late MoveIt server, maps ambiguous models, and clears obsolete gro
   try {
     await act(() => root.render(<Panel context={context} />));
     expect(fields().robot?.disabled).toBe(true);
+    expect(status()).toBeUndefined();
     await publish({ ...instance, plan: undefined });
     expect(fields().robot?.disabled).toBe(true);
     await publish(instance);
     expect(fields().robot?.disabled).toBe(false);
     await select("robot", "one");
     const goal = () => editor.nodes.goal!;
+    const goalChildren = () => goal().children!;
     expect(goal().fields?.tcp?.value).toBe("link");
-    expect(goal().fields?.xyz?.disabled).toBe(true);
+    expect(Object.keys(goal().fields!)).toEqual(["axes", "tcp"]);
+    expect(Object.keys(goalChildren())).toEqual(["coordinates", "snap"]);
+    expect(goalChildren().coordinates?.fields?.xyz?.disabled).toBe(true);
     expect(goal().actions?.[0]).toMatchObject({ label: "Reset goal to current pose", disabled: true });
     expect(fields().group?.value).toBe("arm");
     expect(fields().link?.value).toBe("tool0");
-    expect(fields().ik?.value).toBe("Available");
-    expect(fields().plan?.value).toBe("Available");
-    expect(fields().joints?.warning).toContain("axis");
-    expect(fields().execution?.value).toBe("Action unavailable");
+    expect(Object.keys(fields())).toEqual(["robot", "model", "group", "link"]);
+    expect(status()?.ik).toMatchObject({ label: "IK · Available", icon: "Check", help: "/demo/ik\nkdl" });
+    expect(status()?.plan?.label).toBe("Planning · Available");
+    expect(status()?.joints).toMatchObject({ label: "Joint state · Waiting for 1 of 1", icon: "Clock" });
+    expect(status()?.joints?.warning).toContain("axis");
+    expect(status()?.execution?.label).toBe("Execution · Action unavailable");
+    expect(Object.values(status()!).every((row) => row && !row.fields)).toBe(true);
     expect(fields().model?.warning).toContain("Choose");
     await select("model", "/b/robot_description");
     expect(fields().model?.value).toBe("/b/robot_description");
     const offset = () => act(() => editor.actionHandler({
       action: "update", payload: { path: ["goal", "tcp"], input: "select", value: "offset" },
     }));
+    await act(() => editor.actionHandler({
+      action: "update", payload: { path: ["goal", "snap", "translationSnap"], input: "number", value: 0.02 },
+    }));
+    expect(goalChildren().snap?.fields?.translationSnap?.value).toBe(0.02);
     await offset();
-    expect(goal().fields?.offsetXYZ?.value).toEqual([0, 0, 0]);
+    expect(goalChildren().offset?.fields?.offsetXYZ?.value).toEqual([0, 0, 0]);
+    await act(() => editor.actionHandler({
+      action: "update", payload: { path: ["goal", "offset", "offsetXYZ"], input: "vec3", value: [0.1, 0, 0] },
+    }));
+    expect(goalChildren().offset?.fields?.offsetXYZ?.value).toEqual([0.1, 0, 0]);
     await publish(instance);
     expect(goal().fields?.tcp?.value).toBe("offset");
     await select("link", "flange");
     expect(fields().link?.value).toBe("flange");
     expect(goal().fields?.tcp?.value).toBe("link");
+    expect(goalChildren().offset).toBeUndefined();
     await offset();
     await select("group", "other");
     expect(goal().fields?.tcp?.value).toBe("link");
@@ -83,10 +100,12 @@ it("selects a late MoveIt server, maps ambiguous models, and clears obsolete gro
     expect(fields().link?.value).toBe("tool0");
     expect(fields().model?.warning).toBeUndefined();
     expect(fields().model?.value).toBeUndefined();
-    expect(fields().execution?.value).toBe("Action available");
+    expect(status()?.execution?.label).toBe("Execution · Action available");
+    expect(status()?.joints?.label).toBe("Joint state · Current");
     await publish({ ...instance, id: "new" });
     expect(goal()).toBeUndefined();
     expect(fields().robot?.value).toBeUndefined();
+    expect(status()).toBeUndefined();
     expect(fields().group).toBeUndefined();
     await select("robot", "new");
     await publish();

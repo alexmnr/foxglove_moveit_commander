@@ -48,19 +48,18 @@ export class TransformTree {
     return [...names].sort();
   }
 
-  // A dynamic edge wins even when an older static edge is still cached.
-  // Do not offer a detachable tool or anything downstream of a moving joint.
-  fixedDescendants(root: string) {
-    const children = new Map<string, string[]>();
-    for (const [child, { parent }] of this.fixed) {
-      if (this.dynamic.has(child)) continue;
+  // Follow the current parent of each frame, including tools that move
+  // between robots and trays. A dynamic edge overrides a cached static edge.
+  descendants(root: string) {
+    const children = new Map<string, [string, Matrix4][]>();
+    for (const [child, { parent, matrix }] of new Map([...this.fixed, ...this.dynamic])) {
       if (!children.has(parent)) children.set(parent, []);
-      children.get(parent)!.push(child);
+      children.get(parent)!.push([child, matrix]);
     }
     const offsets = new Map([[root, new Matrix4()]]);
     for (const [parent, pose] of offsets) {
-      for (const child of children.get(parent) ?? []) {
-        if (!offsets.has(child)) offsets.set(child, pose.clone().multiply(this.fixed.get(child)!.matrix));
+      for (const [child, matrix] of children.get(parent) ?? []) {
+        if (!offsets.has(child)) offsets.set(child, pose.clone().multiply(matrix));
       }
     }
     offsets.delete(root);

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.4
+
+- Grouped Goal settings into Coordinates, Snap, and TCP Offset and removed the converted link pose readouts.
+
+## 0.4.3
+
+- Updated TCP choices from the live TF tree to include attached tools and their descendants.
+- Added a coordinate frame selector for goal entry and converted link readouts.
+
+## 0.4.2
+
+- Moved MoveIt diagnostics into a Status subsection with text and icons.
+
 ## 0.4.1
 
 - Defaulted the goal gizmo to tool axes and added a center sphere for translation parallel to the camera view.

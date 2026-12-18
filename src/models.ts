@@ -1,5 +1,5 @@
 import type { Channel, Service } from "@foxglove/ws-protocol";
-import type { Object3D } from "three";
+import type { Matrix4, Object3D } from "three";
 import { createModelOpacity, disposeObject, loadRobot } from "./assets";
 import { Bridge, errorMessage, topic, type BridgeState } from "./bridge";
 import type { Measurement } from "./goal";
@@ -264,20 +264,35 @@ export class LiveModels {
     return this.descriptions.get(source)?.model?.robot;
   }
 
-  measure(source: string | undefined, link: string): Measurement {
+  measure(source: string | undefined, link: string, tip: string): Measurement {
+    const display = frameName(this.settings.frame) || DEFAULT_FRAME;
+    const resolve = this.tree.resolve(display);
+    const references = new Map<string, Matrix4>([[display, resolve(display)!]]);
+    for (const frame of this.tree.frames()) {
+      const pose = resolve(frame);
+      if (pose) references.set(frame, pose);
+    }
+    const descendants = new Map<string, Matrix4>();
     const model = this.settings.models.find((entry) => entry.source === source);
     const robot = model && this.robot(model.source);
-    if (!model || !robot) return { descendants: new Map(), issue: "Add or select the matching robot model." };
+    if (!model || !robot) return { descendants, references, issue: "Add or select the matching robot model." };
     const name = frameName(model.prefix + link);
-    const descendants = this.tree.fixedDescendants(name);
-    if (!model.visible || !model.opacity) return { descendants, issue: "Show the selected robot model." };
+    const tipName = frameName(model.prefix + tip);
+    const linkToTip = this.tree.resolve(name)(tipName);
+    if (linkToTip) {
+      if (tipName !== name) descendants.set(tipName, linkToTip);
+      for (const [frame, tipToFrame] of this.tree.descendants(tipName)) {
+        if (frame !== name) descendants.set(frame, linkToTip.clone().multiply(tipToFrame));
+      }
+    }
+    if (!model.visible || !model.opacity) return { descendants, references, issue: "Show the selected robot model." };
     const node = robot.links[link];
-    if (!node) return { descendants, issue: "Model has no link " + link };
+    if (!node) return { descendants, references, issue: "Model has no link " + link };
     for (let parent: Object3D | null = node; parent; parent = parent.parent) {
-      if (!parent.visible) return { descendants, issue: "Waiting for TF to " + name };
+      if (!parent.visible) return { descendants, references, issue: "Waiting for TF to " + name };
     }
     node.updateWorldMatrix(true, false);
-    return { current: node.matrixWorld, descendants };
+    return { current: node.matrixWorld, descendants, references };
   }
 
   dispose() {
