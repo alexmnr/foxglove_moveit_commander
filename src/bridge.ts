@@ -53,6 +53,7 @@ export type BridgeState = Readonly<{
   info?: ServerInfo;
   channels: readonly Channel[];
   publishedTopics?: Graph;
+  subscribedTopics?: Graph;
   serviceProviders?: Graph;
   services: readonly Service[];
   includeHidden?: boolean;
@@ -182,6 +183,13 @@ export class Bridge {
           if (publisherIds.length) publishedTopics.set(name, publisherIds);
           else publishedTopics.delete(name);
         }
+        const subscribers = this.#state.subscribedTopics;
+        const subscribedTopics = new Map(snapshot ? [] : subscribers);
+        for (const name of update.removedTopics) subscribedTopics.delete(name);
+        for (const { name, subscriberIds } of update.subscribedTopics) {
+          if (subscriberIds.length) subscribedTopics.set(name, subscriberIds);
+          else subscribedTopics.delete(name);
+        }
         const providers = this.#state.serviceProviders;
         const serviceProviders = new Map(snapshot ? [] : providers);
         for (const name of update.removedServices ?? []) serviceProviders.delete(name);
@@ -189,8 +197,9 @@ export class Bridge {
           if (providerIds.length) serviceProviders.set(name, providerIds);
           else serviceProviders.delete(name);
         }
-        if (graphChanged(previous, publishedTopics) || graphChanged(providers, serviceProviders)) {
-          this.#update({ ...this.#state, publishedTopics, serviceProviders });
+        if (graphChanged(previous, publishedTopics) || graphChanged(providers, serviceProviders) ||
+            graphChanged(subscribers, subscribedTopics)) {
+          this.#update({ ...this.#state, publishedTopics, subscribedTopics, serviceProviders });
         }
         // Bridge 3.6.3 can leave an advertisement alive for its own subscriber
         // and emit an empty delta on last-publisher loss. Recheck the full graph
@@ -387,6 +396,25 @@ export class Bridge {
         }
         return reader.readMessage(reply.data);
       }, serviceId, signal);
+  }
+
+  advertiseCdr(topic: string, schemaName: string, schema: string) {
+    const session = this.#ready("clientPublish");
+    if (!session.info?.supportedEncodings?.includes("cdr")) throw new Error("Bridge does not support CDR publishing");
+    const { client } = session;
+    const writer = new MessageWriter(parse(schema, { ros2: true }));
+    const id = client.advertise({ topic, schemaName, encoding: "cdr", schemaEncoding: "ros2msg", schema });
+    let disposed = false;
+    return {
+      send: (message: unknown) => {
+        if (disposed || this.#session !== session) throw new Error("Publisher is disconnected");
+        client.sendMessage(id, writer.writeMessage(message));
+      },
+      dispose: () => {
+        if (!disposed && this.#session === session) client.unadvertise(id);
+        disposed = true;
+      },
+    };
   }
 
   #ready(capability: string): Session {

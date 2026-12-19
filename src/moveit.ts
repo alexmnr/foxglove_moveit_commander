@@ -1,6 +1,7 @@
 import type { Channel } from "@foxglove/ws-protocol";
 import { Bridge, errorMessage, type BridgeState } from "./bridge";
 import { discoverMoveIt, type MoveItEndpoints } from "./interfaces";
+import { plannerChoices, type Planner } from "./planning";
 import { matchModels, parseDescriptions, type PlanningGroup, type SemanticRobot, type VisualModel } from "./semantic";
 
 export type GroupReport = PlanningGroup & {
@@ -19,6 +20,9 @@ export type MoveItReport = {
   plan?: string;
   execution?: string;
   jointTopic?: string;
+  planners?: Planner[];
+  defaultPipeline?: string;
+  plannerIssue?: string;
   groups: GroupReport[];
 };
 
@@ -43,6 +47,10 @@ class Instance {
   private missing = new Map<string, string[]>();
   private jointStop?: () => void;
   private expiry: ReturnType<typeof setInterval>;
+  private plannerRequest?: AbortController;
+  private planners?: Planner[];
+  private plannerIssue?: string;
+  private defaultPipeline?: string;
 
   constructor(private bridge: Bridge, public endpoints: MoveItEndpoints, private changed: () => void) {
     const { urdf, srdf, jointStates } = endpoints;
@@ -51,11 +59,39 @@ class Instance {
     this.watchJoints(jointStates);
     this.expiry = setInterval(() => this.checkJoints(), 500);
     this.schedule();
+    this.queryPlanners();
   }
 
   sync(next: MoveItEndpoints) {
+    const plannersChanged = this.endpoints.queryPlanners?.id !== next.queryPlanners?.id;
     if (this.endpoints.jointStates !== next.jointStates) this.watchJoints(next.jointStates);
     this.endpoints = next;
+    if (plannersChanged) this.queryPlanners();
+  }
+
+  private queryPlanners() {
+    this.plannerRequest?.abort();
+    this.planners = undefined;
+    this.defaultPipeline = undefined;
+    const service = this.endpoints.queryPlanners;
+    this.plannerIssue = service ? "Reading available planners…" : "Planner discovery service unavailable";
+    if (!service) return;
+    const { signal } = this.plannerRequest = new AbortController();
+    void this.parameter("default_planning_pipeline", signal).then((pipeline) => {
+      if (signal.aborted) return;
+      this.defaultPipeline = pipeline || undefined;
+      this.changed();
+    }).catch(() => {});
+    void this.bridge.callService(service.id, {}, signal).then((reply) => {
+      if (signal.aborted) return;
+      this.planners = plannerChoices(reply);
+      this.plannerIssue = this.planners.length ? undefined : "MoveIt reported no planners";
+      this.changed();
+    }).catch((error) => {
+      if (signal.aborted) return;
+      this.plannerIssue = errorMessage(error);
+      this.changed();
+    });
   }
 
   private watch(name: string, channel?: Channel) {
@@ -85,12 +121,16 @@ class Instance {
         const { name, position } = message as { name: string[]; position: number[] };
         if (name.length !== position.length) return;
         const now = performance.now();
+        let moved = false;
         for (const [index, joint] of name.entries()) {
           const value = position[index]!;
-          if (Number.isFinite(value)) this.samples.set(joint, { position: value, stamp: now });
-          else this.samples.delete(joint);
+          if (Number.isFinite(value)) {
+            moved ||= this.samples.get(joint)?.position !== value;
+            this.samples.set(joint, { position: value, stamp: now });
+          } else if (this.samples.delete(joint)) moved = true;
         }
         this.checkJoints();
+        if (moved) this.changed();
       }, () => {
         this.samples.clear();
         this.checkJoints();
@@ -102,7 +142,12 @@ class Instance {
 
   private checkJoints() {
     const cutoff = performance.now() - STALE_MS;
-    for (const [name, { stamp }] of this.samples) if (stamp < cutoff) this.samples.delete(name);
+    let expired = false;
+    for (const [name, { stamp }] of this.samples) {
+      if (stamp >= cutoff) continue;
+      expired = this.samples.delete(name) || expired;
+    }
+    if (expired) this.changed();
     for (const group of this.robot?.groups ?? []) {
       const missing = group.joints.filter((joint) => !this.samples.has(joint));
       if (missing.join() === this.missing.get(group.name)?.join()) continue;
@@ -125,7 +170,18 @@ class Instance {
       }
       return positions;
     };
-    return { group, root: this.robot.root, serviceId: this.endpoints.ik.id, seed };
+    const measured = () => {
+      const positions = seed();
+      if (!positions) return undefined;
+      const cutoff = performance.now() - STALE_MS;
+      for (const joint of this.robot?.joints ?? []) {
+        const sample = this.samples.get(joint);
+        if (sample && sample.stamp >= cutoff) positions.set(joint, sample.position);
+      }
+      return positions;
+    };
+    const { ik, plan, node } = this.endpoints;
+    return { group, root: this.robot.root, serviceId: ik.id, plan, node, seed, measured };
   }
 
   private async parameter(name: string, signal: AbortSignal): Promise<string | undefined> {
@@ -209,6 +265,7 @@ class Instance {
       id: this.id, node, namespace, robot: robot?.name,
       issue: robot ? undefined : this.issue ?? "Reading descriptions…",
       ik: ik?.name, plan: plan?.name, execution, jointTopic: jointStates?.topic,
+      planners: this.planners, plannerIssue: this.plannerIssue, defaultPipeline: this.defaultPipeline,
       groups: robot?.groups.map((group) => ({
         ...group, solver: this.solvers.get(group.name), missingJoints: this.missing.get(group.name) ?? group.joints,
         ...matchModels(namespace, robot, group, models),
@@ -218,6 +275,7 @@ class Instance {
 
   dispose() {
     this.request?.abort();
+    this.plannerRequest?.abort();
     clearTimeout(this.retry);
     clearInterval(this.expiry);
     this.jointStop?.();

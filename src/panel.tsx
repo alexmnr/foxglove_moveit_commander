@@ -1,17 +1,19 @@
 import type { PanelExtensionContext, SettingsTreeChildren } from "@foxglove/extension";
-import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { GoalSession } from "./goal";
 import { goalSettings } from "./goalSettings";
 import { EMPTY_REPORT, type SceneReport } from "./models";
 import { moveItSettings, selectMoveIt, type Selection } from "./moveitSettings";
+import { DEFAULT_PLANNING, defaultPlanner, plannerKey, validScale, type Planner, type PlanningOptions } from "./planning";
 import { boundedNumber, connectionUrl, DEFAULT_FRAME, DEFAULT_OPACITY, readSettings, VIEW_LIMITS } from "./settings";
 import { useFoxgloveSource } from "./source";
 import { frameName } from "./transforms";
-import { Viewport, type CameraAction } from "./viewport";
+import { Viewport, type CameraAction, type MotionReport, type ViewportHandle } from "./viewport";
 import "./panel.css";
 
 const hiddenError = "Hidden ROS 2 action endpoints are disabled.";
 const enableHiddenCommand = "ros2 run foxglove_bridge foxglove_bridge --ros-args -p include_hidden:=true";
+const PLAYBACK_STEPS = 1000;
 
 export function Panel({ context }: { context: PanelExtensionContext }) {
   const source = useFoxgloveSource(context);
@@ -20,7 +22,30 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
   const [report, setReport] = useState(EMPTY_REPORT);
   const [selection, setSelection] = useState<Selection>({});
   const { id, group, link } = selection;
-  const selectedGroup = report.moveit.find((entry) => entry.id === id)?.groups.find((entry) => entry.name === group);
+  const instance = report.moveit.find((entry) => entry.id === id);
+  const selectedGroup = instance?.groups.find((entry) => entry.name === group);
+  const [planner, setPlanner] = useState<{ robot?: string; key: string }>();
+  const [scaling, setScaling] = useState(DEFAULT_PLANNING);
+  const planners = useMemo(() => {
+    const choices = new Map<string, Planner>();
+    for (const choice of instance?.planners ?? []) {
+      if (choice.group && choice.group !== group) continue;
+      if (!choice.group && instance?.groups.some(({ name }) => choice.id === name)) continue;
+      choices.set(plannerKey(choice), choice);
+    }
+    return choices;
+  }, [instance, group]);
+  const selectedPlanner = id === planner?.robot ? planners.get(planner?.key ?? "") : undefined;
+  const plannerSelection = plannerKey(selectedPlanner);
+  const fallback = defaultPlanner(instance?.planners ?? [], instance?.defaultPipeline);
+  const effectivePlanner = selectedPlanner ?? fallback;
+  const pipeline = effectivePlanner?.pipeline;
+  const plannerId = effectivePlanner?.id;
+  const planning = useMemo<PlanningOptions>(() => ({
+    ...scaling, planner: pipeline && plannerId !== undefined ? { pipeline, id: plannerId } : undefined,
+  }), [scaling, pipeline, plannerId, plannerSelection]);
+  const [motion, setMotion] = useState<MotionReport>();
+  const viewport = useRef<ViewportHandle>(null);
   const model = selection.model ?? selectedGroup?.automatic;
   const tip = selectedGroup?.tip ?? link;
   const prefix = settings.models.find((entry) => entry.source === model)?.prefix;
@@ -73,6 +98,24 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
       nodes: {
         moveit: moveItSettings(report.moveit, selection),
         ...(goal ? { goal: goalSettings(goal) } : {}),
+        ...(instance ? { planning: {
+          label: "Planning",
+          fields: {
+            planner: {
+              label: "Planner", input: "select", value: plannerSelection,
+              options: [{ label: fallback ? "Default · " + fallback.id : "MoveIt default", value: "" },
+                ...[...planners].map(([value, choice]) => ({
+                label: [choice.pipeline, choice.id || "default", choice.unavailable].filter(Boolean).join(" · "),
+                value, disabled: Boolean(choice.unavailable),
+              }))],
+              warning: instance.plannerIssue,
+            },
+            velocity: { label: "Velocity (%)", input: "number", value: scaling.velocity, max: 100, step: 1,
+              help: "Enter a value greater than 0 and at most 100." },
+            acceleration: { label: "Acceleration (%)", input: "number", value: scaling.acceleration, max: 100, step: 1,
+              help: "Enter a value greater than 0 and at most 100." },
+          },
+        } } : {}),
         view: {
           label: "View",
           warning: report.tfErrors.join("\n") || undefined,
@@ -129,6 +172,13 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
           goal?.edit(field ?? key, value);
         } else if (section === "moveit") {
           setSelection((current) => selectMoveIt(report.moveit, current, key, text));
+        } else if (section === "planning") {
+          if (key === "planner" && (text === "" || (planners.has(text) && !planners.get(text)?.unavailable))) {
+            setPlanner({ robot: id, key: text });
+          }
+          if ((key === "velocity" || key === "acceleration") && validScale(value)) {
+            setScaling((current) => current[key] === value ? current : { ...current, [key]: value });
+          }
         } else if (section === "models" && key === "source") {
           if (available.includes(text)) addModel(text);
         } else if (section === "models" && key) {
@@ -153,12 +203,14 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
         }
       },
     });
-  }, [context, settings, report, selection, goal, revision]);
+  }, [context, settings, report, selection, goal, revision, planners, plannerSelection, fallback, scaling, instance, id]);
 
+  const execution = motion?.execution;
   return (
     <div className="fgmc" data-theme={source.theme}>
-      <Viewport theme={source.theme} settings={settings} url={connectionUrl(source.connection)}
-        camera={camera} report={updateReport} goal={goal} model={model} robotId={id} group={group} revision={revision} />
+      <Viewport ref={viewport} theme={source.theme} settings={settings} url={connectionUrl(source.connection)}
+        camera={camera} report={updateReport} goal={goal} model={model} robotId={id} group={group} node={instance?.node}
+        revision={revision} planning={planning} reportMotion={setMotion} />
       {goal?.validation && (
         <div className="fgmc-ik" data-state={goal.validation.state} role="status">{goal.validation.message}</div>
       )}
@@ -176,6 +228,33 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
         <div className="fgmc-bridge-error" role="alert">
           {hiddenError} Restart the bridge using this command.
           <code>{enableHiddenCommand}</code>
+        </div>
+      )}
+      {(instance || execution?.message) && (
+        <div className="fgmc-motion" role="group" aria-label="Motion planning and execution">
+          <div className="fgmc-motion-buttons">
+            {instance && <>
+              <button disabled={!motion?.canPlan} onClick={() => viewport.current?.command("plan")}>Plan</button>
+              <button disabled={!execution?.canExecute} title={execution?.unavailable}
+                onClick={() => viewport.current?.command("execute")}>Execute</button>
+            </>}
+            <button disabled={!execution?.canStop} title="Stop the selected MoveIt instance’s active execution"
+              onClick={() => viewport.current?.command("stop")}>Stop</button>
+            {execution?.canDismiss && <button onClick={() => viewport.current?.command("dismiss")}>Clear after verifying idle</button>}
+          </div>
+          {motion?.hasPlan && <div className="fgmc-playback">
+            <button disabled={!motion.duration} onClick={() => viewport.current?.command("play")}>
+              {motion.playing ? "Pause preview" : "Play preview"}
+            </button>
+            <input type="range" aria-label="Planned trajectory time" aria-valuetext={motion.elapsed.toFixed(1) + " seconds"}
+              min={0} max={PLAYBACK_STEPS} step={1} disabled={!motion.duration}
+              value={motion.duration ? Math.round(PLAYBACK_STEPS * motion.elapsed / motion.duration) : 0}
+              onChange={(event) => viewport.current?.command("seek", motion.duration * event.currentTarget.valueAsNumber / PLAYBACK_STEPS)} />
+            <output>{motion.elapsed.toFixed(1)} / {motion.duration.toFixed(1)} s</output>
+          </div>}
+          {motion?.message && <div role="status">{motion.message}</div>}
+          {motion?.hasPlan && execution?.unavailable && <div role="status">{execution.unavailable}</div>}
+          {execution?.message && <div role="status">{execution.node} · {execution.message}</div>}
         </div>
       )}
     </div>

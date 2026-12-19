@@ -97,3 +97,30 @@
 .fgmc[data-theme="light"] .fgmc-ik[data-state="pending"] { color: #845000; }
 .fgmc .fgmc-ik:is([data-state="failed"], [data-state="timeout"]) { color: var(--fgmc-error-text); }
 .fgmc:has(.fgmc-bridge-error) .fgmc-ik { bottom: 75px; }
+
+.fgmc-motion {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid #627585;
+  border-radius: 5px;
+  background: var(--fgmc-background);
+  color: CanvasText;
+  overflow-wrap: anywhere;
+}
+
+.fgmc-motion-buttons, .fgmc-playback {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.fgmc-motion button { font: inherit; }
+.fgmc-playback input { width: min(112px, 26vw); accent-color: #f4ac52; }
+.fgmc-playback output { font-variant-numeric: tabular-nums; }

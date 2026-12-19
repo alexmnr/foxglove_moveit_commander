@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import {
   AxesHelper,
   Box3,
@@ -18,9 +18,11 @@ import {
 } from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { Bridge } from "./bridge";
+import { MotionExecution } from "./execution";
 import { GoalGizmo } from "./gizmo";
 import type { GoalSession } from "./goal";
 import { EMPTY_REPORT, LiveModels, type SceneReport } from "./models";
+import { DEFAULT_PLANNING, type PlanningOptions } from "./planning";
 import { VIEW_DEFAULTS, type Settings } from "./settings";
 
 export type Theme = "light" | "dark";
@@ -52,7 +54,17 @@ function groundGrid(spacing: number, z: number) {
   return lines;
 }
 
-function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => void) {
+export type MotionReport = {
+  canPlan: boolean;
+  hasPlan: boolean;
+  duration: number;
+  elapsed: number;
+  playing: boolean;
+  message?: string;
+  execution: MotionExecution["state"];
+};
+
+function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => void, reportMotion: (motion: MotionReport) => void) {
   const renderer = new WebGLRenderer({ antialias: true });
   const scene = new Scene();
   const sky = new HemisphereLight(0xffffff, 0xabb9cc, 1.8);
@@ -97,18 +109,45 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
   let model: string | undefined;
   let robotId: string | undefined;
   let group: string | undefined;
+  let options = DEFAULT_PLANNING;
+  let disposed = false;
+  let lastMotion = "";
+  const execution = new MotionExecution(render);
   const gizmo = new GoalGizmo(camera, canvas, controls, render);
   scene.add(gizmo.root, gizmo.accepted);
+  function updateGoal() {
+    const session = goal;
+    return models && session && robotId && group
+      ? models.updateGoal(session, model, robotId, group, () => gizmo.activeDrag(session), options) : undefined;
+  }
+  function updateMotion() {
+    const motion = models?.motion;
+    const state = execution.state;
+    const report: MotionReport = {
+      canPlan: !state.busy && motion?.canPlan === true,
+      hasPlan: motion?.plan !== undefined,
+      duration: motion?.plan?.duration ?? 0,
+      elapsed: motion?.playing ? Math.min(motion.plan?.duration ?? 0, Math.round(motion.elapsed * 10) / 10) : motion?.elapsed ?? 0,
+      playing: motion?.playing ?? false,
+      message: motion?.message,
+      execution: { ...state, canExecute: state.canExecute && motion?.canExecute === true },
+    };
+    const signature = JSON.stringify(report);
+    if (signature !== lastMotion) {
+      lastMotion = signature;
+      reportMotion(report);
+    }
+  }
   function render() {
-    if (frame === undefined && !lost) {
+    if (frame === undefined && !disposed) {
       frame = requestAnimationFrame(() => {
         frame = undefined;
         models?.update();
-        const session = goal;
-        const accepted = models && session && robotId && group
-          ? models.updateGoal(session, model, robotId, group, () => gizmo.activeDrag(session)) : undefined;
-        gizmo.update(models && session, accepted);
-        renderer.render(scene, camera);
+        const accepted = updateGoal();
+        gizmo.update(models && goal, accepted);
+        if (!lost) renderer.render(scene, camera);
+        updateMotion();
+        if (models?.motion.playing) render();
       });
     }
   }
@@ -133,6 +172,7 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
       frame = undefined;
     }
     onContextError(true);
+    render();
   };
   const contextRestored = () => {
     lost = false;
@@ -149,12 +189,27 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
   resize();
 
   return {
-    edit(next: GoalSession | undefined, source: string | undefined, id?: string, groupName?: string) {
+    edit(next: GoalSession | undefined, source: string | undefined, id: string | undefined,
+         groupName: string | undefined, node: string | undefined, planning: PlanningOptions) {
       if (goal !== next || model !== source || robotId !== id || group !== groupName) models?.clearGoal();
       goal = next;
       model = source;
       robotId = id;
       group = groupName;
+      options = planning;
+      execution.select(node);
+      render();
+    },
+    command(action: MotionCommand, time?: number) {
+      if (action === "stop") execution.stop();
+      if (action === "dismiss") execution.dismiss();
+      if (lost) return;
+      models?.update();
+      updateGoal();
+      if (action === "plan" && !execution.state.busy) void models?.motion.request();
+      if (action === "execute") execution.execute(() => models?.motion.take());
+      if (action === "play") models?.motion.pauseOrPlay();
+      if (action === "seek" && time !== undefined) models?.motion.seek(time);
       render();
     },
     configure(url: string | undefined, settings: Settings, report: (value: SceneReport) => void) {
@@ -175,6 +230,7 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
         return;
       }
       models?.dispose();
+      execution.connect(undefined);
       bridge?.stop();
       models = undefined;
       bridge = undefined;
@@ -182,6 +238,7 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
       if (url) {
         bridge = new Bridge(url);
         models = new LiveModels(bridge, settings, scene, render, report);
+        execution.connect(bridge);
         bridge.start();
       }
     },
@@ -213,6 +270,8 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
       controls.update();
     },
     dispose() {
+      disposed = true;
+      execution.dispose();
       gizmo.dispose();
       models?.dispose();
       bridge?.stop();
@@ -238,8 +297,10 @@ function mountScene(host: HTMLDivElement, onContextError: (lost: boolean) => voi
 }
 
 export type CameraAction = { focus?: string };
+export type MotionCommand = "plan" | "execute" | "stop" | "play" | "seek" | "dismiss";
+export type ViewportHandle = { command: (action: MotionCommand, time?: number) => void };
 
-export function Viewport({ theme, settings, url, camera, report, goal, model, robotId, group, revision }: {
+export const Viewport = forwardRef<ViewportHandle, {
   theme: Theme;
   settings: Settings;
   url?: string;
@@ -248,18 +309,22 @@ export function Viewport({ theme, settings, url, camera, report, goal, model, ro
   model?: string;
   robotId?: string;
   group?: string;
+  node?: string;
+  planning: PlanningOptions;
   revision: number;
   report: (value: SceneReport) => void;
-}) {
+  reportMotion: (value: MotionReport) => void;
+}>(function Viewport({ theme, settings, url, camera, report, goal, model, robotId, group, node, planning, revision, reportMotion }, ref) {
   const host = useRef<HTMLDivElement>(null);
   const scene = useRef<ReturnType<typeof mountScene>>();
   const [error, setError] = useState<string>();
+  useImperativeHandle(ref, () => ({ command: (action, time) => scene.current?.command(action, time) }), []);
   useLayoutEffect(() => {
     if (!host.current) {
       return;
     }
     try {
-      const mounted = mountScene(host.current, (lost) => setError(lost ? "WebGL context lost" : undefined));
+      const mounted = mountScene(host.current, (lost) => setError(lost ? "WebGL context lost" : undefined), reportMotion);
       scene.current = mounted;
       return () => {
         mounted.dispose();
@@ -269,16 +334,16 @@ export function Viewport({ theme, settings, url, camera, report, goal, model, ro
       setError(cause instanceof Error ? cause.message : String(cause));
       return;
     }
-  }, []);
+  }, [reportMotion]);
   useEffect(() => {
     scene.current?.applyTheme(theme);
   }, [theme]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     scene.current?.configure(url, settings, report);
   }, [url, settings, report]);
   useLayoutEffect(() => {
-    scene.current?.edit(goal, model, robotId, group);
-  }, [goal, model, robotId, group, revision]);
+    scene.current?.edit(goal, model, robotId, group, node, planning);
+  }, [goal, model, robotId, group, node, planning, revision]);
   useEffect(() => {
     if (camera?.focus) scene.current?.focus(camera.focus);
     else if (camera) scene.current?.reset();
@@ -290,4 +355,4 @@ export function Viewport({ theme, settings, url, camera, report, goal, model, ro
       {error && <p className="fgmc-scene-error" role="alert">3D viewport unavailable. {error}</p>}
     </>
   );
-}
+});

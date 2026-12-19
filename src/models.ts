@@ -5,8 +5,9 @@ import { createModelOpacity, disposeObject, loadRobot } from "./assets";
 import { Bridge, errorMessage, topic, type BridgeState } from "./bridge";
 import type { GoalSession, Measurement } from "./goal";
 import { IkValidator } from "./ik";
-import { IkPreview } from "./ikPreview";
+import { IkPreview, PLANNED_COLOR } from "./ikPreview";
 import { MoveItDiscovery, type MoveItReport } from "./moveit";
+import { MotionPlanning, samplePlan, type PlanningOptions } from "./planning";
 import type { PlanningGroup, VisualModel } from "./semantic";
 import { DEFAULT_FRAME, type Model, type Settings } from "./settings";
 import { frameName, MeasuredRobot, TransformTree, type Transform } from "./transforms";
@@ -169,8 +170,10 @@ const TF_TOPICS = ["/tf", "/tf_static"] as const;
 export class LiveModels {
   private moveit: MoveItDiscovery;
   private ik: IkValidator;
+  readonly motion: MotionPlanning;
   private preview?: IkPreview;
-  private binding?: { goal: GoalSession; epoch: number; group: PlanningGroup; robot: URDFRobot };
+  private planPreview?: IkPreview;
+  private binding?: { goal: GoalSession; epoch: number; group: PlanningGroup; robot: URDFRobot; continuous: Set<string> };
   private descriptions = new Map<string, Description>();
   private tree = new TransformTree();
   private streams: Record<(typeof TF_TOPICS)[number], Stream> = { "/tf": {}, "/tf_static": {} };
@@ -186,6 +189,7 @@ export class LiveModels {
   ) {
     this.moveit = new MoveItDiscovery(bridge, render);
     this.ik = new IkValidator(bridge, render);
+    this.motion = new MotionPlanning(bridge, render);
     this.unsubscribe = bridge.subscribe(() => this.sync(this.settings));
     this.sync(settings);
   }
@@ -272,7 +276,8 @@ export class LiveModels {
     return this.descriptions.get(source)?.model?.robot;
   }
 
-  updateGoal(goal: GoalSession, source: string | undefined, id: string, name: string, activeDrag: () => object | undefined) {
+  updateGoal(goal: GoalSession, source: string | undefined, id: string, name: string,
+             activeDrag: () => object | undefined, options: PlanningOptions) {
     goal.observe(this.measure(source, goal.link, goal.tip));
     const ik = this.moveit.kinematics(id, name);
     const robot = source && this.robot(source);
@@ -291,22 +296,41 @@ export class LiveModels {
     if (this.binding?.goal !== goal || this.binding.epoch !== epoch ||
         this.binding.robot !== robot || this.binding.group !== group) {
       this.clearGoal();
-      this.binding = { goal, epoch, group, robot };
+      const continuous = new Set(Object.values(robot.joints).filter((joint) => joint.jointType === "continuous")
+        .map((joint) => joint.name));
+      this.binding = { goal, epoch, group, robot, continuous };
     }
     const binding = this.binding;
     const drag = activeDrag();
     const active = () => this.binding === binding && goal.epoch === epoch && this.robot(source) === robot &&
       this.moveit.kinematics(id, name)?.group === group;
     root.updateWorldMatrix(true, false);
+    const pose = root.matrixWorld.clone().invert().multiply(linkPose);
+    const current = () => goal.revision === revision && active();
     this.ik.update({
       serviceId, group, frame: ik.root, link: goal.link, tcpPose, revision, seed,
-      linkPose: root.matrixWorld.clone().invert().multiply(linkPose),
-      current: () => goal.revision === revision && active(),
+      linkPose: pose, current,
       previewDuringDrag: drag ? () => activeDrag() === drag && active() : undefined,
     });
+    this.motion.update(ik.plan ? {
+      serviceId: ik.plan.id, binding, revision, group: group.name, joints: group.joints, continuous: binding.continuous,
+      link: goal.link, frame: ik.root, pose, options, current: () => current() && !activeDrag(), measured: ik.measured,
+    } : undefined);
+    const plan = this.motion.plan;
+    if (plan) {
+      this.motion.tick(performance.now());
+      const positions = samplePlan(plan, this.motion.elapsed);
+      if (!this.planPreview) this.planPreview = new IkPreview(robot, positions, this.scene, PLANNED_COLOR);
+      else this.planPreview.update(positions);
+      this.preview?.dispose();
+      this.preview = undefined;
+    } else {
+      this.planPreview?.dispose();
+      this.planPreview = undefined;
+    }
     if (this.ik.status) goal.reportValidation(this.ik.status);
     const accepted = this.ik.accepted;
-    if (accepted) {
+    if (accepted && !plan) {
       if (!this.preview) this.preview = new IkPreview(robot, accepted.joints, this.scene);
       else this.preview.update(accepted.joints);
     }
@@ -316,8 +340,11 @@ export class LiveModels {
   clearGoal() {
     this.binding = undefined;
     this.ik.clear();
+    this.motion.update();
     this.preview?.dispose();
     this.preview = undefined;
+    this.planPreview?.dispose();
+    this.planPreview = undefined;
   }
 
   measure(source: string | undefined, link: string, tip: string): Measurement {

@@ -1,6 +1,6 @@
 # MoveIt Commander for Foxglove
 
-MoveIt Commander displays live ROS 2 robots and cell geometry in a Three.js viewport. Phase 5 validates six-axis end-effector goals with MoveIt IK and previews the accepted robot configuration. URDF and TF visualization works before MoveIt starts. Planning and execution are reserved for Phase 6.
+MoveIt Commander displays live ROS 2 robots and cell geometry in a Three.js viewport. Edit six-axis end-effector goals, validate them with MoveIt IK, then plan, preview and execute trajectories. URDF and TF visualization works before MoveIt starts.
 
 ## Build and install
 
@@ -60,6 +60,15 @@ The panel sends up to one request every 120 ms, with one in flight. The first re
 
 IK checks self-collision and objects in the selected MoveIt planning scene. To participate in collision checking, cell geometry and attached tools must be present in that scene. Loading a visualization URDF in the panel only adds its visuals. MoveIt Jazzy can report `NO_IK_SOLUTION` when its solver exhausts the search budget. The panel shows **No collision-free IK solution found** for that response and reports explicit MoveIt and bridge deadline timeouts separately. [MoveIt Jazzy IK implementation](https://github.com/moveit/moveit2/blob/2.12.4/moveit_ros/move_group/src/default_capabilities/kinematics_service_capability.cpp)
 
+## Plan and execute
+
+1. Select a robot and group, then edit the end-effector or TCP goal. Under **Planning**, choose a planner and set **Velocity (%)** and **Acceleration (%)** independently. Both default to 10% and accept numbers greater than zero through 100. The panel selects PTP when Pilz is the default pipeline, since Pilz requires a command name. Choose **LIN** for a straight Cartesian move of the selected MoveIt link. CIRC and CHOMP are disabled because this editor sends a single pose goal. CIRC needs an auxiliary waypoint and CHOMP needs a joint-space goal.
+2. Click **Plan**. The request sends fresh measured joint positions and the selected link pose to MoveIt. The amber robot interpolates the returned joint trajectory at its waypoint times. It loops alongside the live robot, and you can pause or scrub through the displayed duration.
+3. Click **Execute** to submit the retained trajectory once. The plan is consumed on submission, and feedback and the result appear beside the controls. Plan again after a goal, robot, group, link, TCP, planner or scaling edit, a reconnect, expired start positions, or measured drift beyond 0.01 rad or m from the returned start.
+4. Click **Stop** during execution. It publishes `stop` to the selected MoveIt instance's `trajectory_execution_event` topic and waits for the action result. Reselect the executing robot if you switched away. The event affects the instance's active trajectory. [MoveIt Jazzy trajectory execution manager](https://github.com/moveit/moveit2/blob/2.12.4/moveit_ros/planning/trajectory_execution_manager/src/trajectory_execution_manager.cpp)
+
+If the panel loses its connection during execution, it reports an unknown outcome until it can recover the original goal's result. An unknown result can be cleared once you have verified that the robot is idle. Plans and execution tracking are temporary and belong to the open panel.
+
 ### Required MoveIt interfaces
 
 Keep `services` and `connectionGraph` enabled. Discovery uses ROS types and graph providers, so renamed servers and remapped services work when their provider is visible. Without a graph, the panel assumes one `move_group` per namespace.
@@ -69,8 +78,10 @@ Keep `services` and `connectionGraph` enabled. Discovery uses ROS types and grap
 | Descriptions | The provider's `get_parameters` service, `robot_description` and `robot_description_semantic` string topics, or bridge parameter reads |
 | Solver | `robot_description_kinematics.<group>.kinematics_solver` on the MoveIt node |
 | IK and planning | `moveit_msgs/srv/GetPositionIK` and `moveit_msgs/srv/GetMotionPlan` with ROS 2 CDR schemas |
+| Planner discovery | `moveit_msgs/srv/QueryPlannerInterfaces` and the MoveIt node's `default_planning_pipeline` parameter |
 | Joint positions | `sensor_msgs/msg/JointState` |
-| Execution | `moveit_msgs/action/ExecuteTrajectory` with `send_goal`, `get_result`, `cancel_goal`, `feedback` and `status` under the same `_action` path |
+| Execution | `moveit_msgs/action/ExecuteTrajectory` with `send_goal`, `get_result`, `feedback` and `status` under the same `_action` path |
+| Stop | A `std_msgs/msg/String` subscription on `trajectory_execution_event` in the selected MoveIt namespace, with the MoveIt node as the sole graph subscriber |
 
 ## View controls
 
@@ -93,7 +104,7 @@ The panel checks `include_hidden` through the bridge’s standard read-only para
 ros2 run foxglove_bridge foxglove_bridge --ros-args -p include_hidden:=true
 ```
 
-Keep the bridge’s `services` capability and the node’s `get_parameters` service enabled so the panel can read the flag. If you customize topic or service allowlists, allow the required action topics and services. See the [Foxglove Bridge 3.6.3 launch settings](https://github.com/foxglove/foxglove-sdk/blob/ros-v3.6.3/ros/src/foxglove_bridge/README.md).
+Keep the bridge’s `services` capability and the node’s `get_parameters` service enabled so the panel can read the flag. Execution also requires `clientPublish` and `connectionGraph` so the panel can verify and publish to the selected instance's Stop topic. If you customize allowlists, allow the required action topics and services and add the namespaced `trajectory_execution_event` topics to `client_topic_whitelist`. [Foxglove Bridge 3.6.3 launch settings](https://github.com/foxglove/foxglove-sdk/blob/ros-v3.6.3/ros/src/foxglove_bridge/README.md)
 
 Launch a local bridge in `ros2_jazzy` if one is needed:
 
@@ -110,6 +121,16 @@ distrobox enter --no-tty --name ros2_jazzy -- zsh -c '
 The target is Foxglove Desktop 3.7.0. The mock-cell checks use Node.js 26.15, Three.js 0.187.0, urdf-loader 0.13.1, ROS 2 Jazzy, MoveIt 2.12.4 and Foxglove Bridge 3.6.3. The active WebSocket source is reported by [Foxglove’s extension API](https://docs.foxglove.dev/docs/extensions/extension-api/type-aliases/RenderState#connection).
 
 ## Verification
+
+For the Phase 6 mock-cell acceptance test, run this in the extension directory inside `ros2_jazzy`. The test commands short trajectories on both arms, stops a return mid-motion and recovers the NEX10 action result after reconnect. Use these motion tests on mock hardware. Set `FOXGLOVE_MOCK_DEMO_URL` to a separate bridge running the stock UR5e mock driver and MoveIt in an isolated ROS domain to exercise OMPL.
+
+For the UR5e demo, use `ur_control.launch.py ur_type:=ur5e robot_ip:=127.0.0.1 use_mock_hardware:=true launch_rviz:=false` and `ur_moveit.launch.py ur_type:=ur5e launch_rviz:=false`. Keep the stock `scaled_joint_trajectory_controller` active. Begin from a nonsingular mock pose, for example with `elbow_joint` at −0.5 rad and `wrist_2_joint` at 0.5 rad while the other joints remain at their launch values.
+
+```zsh
+FOXGLOVE_MOCK_CELL_URL=ws://127.0.0.1:8765 npm test -- test/motion.live.test.ts
+```
+
+In Foxglove Desktop, load both mock robots and select one under **MoveIt**. Plan a short reachable goal with PTP, then replay it with LIN. Watch the amber robot loop, pause it and scrub to the end. Change either scaling value and verify **Execute** disables until you plan again. With a slow mock trajectory, execute it and use **Stop** while the robot is moving. The panel should report the final action result. Repeat with the other arm.
 
 For a read-only check against a running UR20, NEX10 and RGT cell, run this in the extension directory inside `ros2_jazzy`. The tests compare every URDF link to TF and check both MoveIt servers, groups, tips, solver settings, joint positions, action endpoints and fixed tool-hook goal conversions.
 

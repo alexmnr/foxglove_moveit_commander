@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+- Discover MoveIt planners, including Pilz PTP and LIN, and plan six-axis goals with independent velocity and acceleration scaling.
+- Loop the amber trajectory preview alongside the measured robot. Pause playback and scrub to a selected time.
+- Execute the retained trajectory once, track its ROS action result by goal ID, and stop the selected MoveIt instance through its execution event topic.
+- Invalidate plans on goal, motion-setting or starting-state changes. Recover execution results after reconnect without resubmitting goals.
+
 ## 0.5.1
 
 - Show recent collision-aware IK samples during continuous gizmo dragging. The release pose still gets its own validation status, and late intermediate replies are discarded.

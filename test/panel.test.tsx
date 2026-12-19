@@ -1,23 +1,80 @@
 // @vitest-environment jsdom
 import type { Immutable, PanelExtensionContext, SettingsTree, SettingsTreeAction } from "@foxglove/extension";
-import { act, useEffect } from "react";
+import { act, forwardRef, useEffect, useImperativeHandle } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { EMPTY_REPORT, type SceneReport } from "../src/models";
 import type { MoveItReport } from "../src/moveit";
 import { Panel } from "../src/panel";
 import { VIEW_DEFAULTS } from "../src/settings";
+import type { MotionReport, ViewportHandle } from "../src/viewport";
 
 let update: (value: SceneReport) => void;
+let updateMotion: (value: MotionReport) => void;
+const command = vi.fn();
 vi.mock("../src/viewport", () => ({
-  Viewport: ({ report }: { report: (value: SceneReport) => void }) => {
+  Viewport: forwardRef<ViewportHandle, {
+    report: (value: SceneReport) => void; reportMotion: (value: MotionReport) => void;
+  }>(({ report, reportMotion }, ref) => {
+    useImperativeHandle(ref, () => ({ command }));
     useEffect(() => {
       update = report;
+      updateMotion = reportMotion;
       report({ ...EMPTY_REPORT, topics: ["/nex10/robot_description", "/ur20/robot_description"] });
-    }, [report]);
+    }, [report, reportMotion]);
     return null;
-  },
+  }),
 }));
+
+it("exposes available planners, validates separate scaling, and routes preview and motion controls", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("matchMedia", () => ({ matches: false }));
+  let editor: Immutable<SettingsTree>;
+  const context = {
+    watch: vi.fn(), saveState: vi.fn(),
+    updatePanelSettingsEditor: (tree: Immutable<SettingsTree>) => { editor = tree; },
+  } as unknown as PanelExtensionContext;
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const scale = (field: string, value: number) => act(() =>
+    editor.actionHandler({ action: "update", payload: { path: ["planning", field], input: "number", value } }));
+  try {
+    await act(() => root.render(<Panel context={context} />));
+    await act(() => update({ ...EMPTY_REPORT, moveit: [{
+      id: "1", node: "/arm/move_group", namespace: "/arm", ik: "/arm/ik", plan: "/arm/plan",
+      groups: [{ name: "arm", tip: "tool", links: ["tool"], joints: ["axis"], sources: [], missingJoints: [] }],
+      planners: [{ id: "LIN", pipeline: "pilz" }, { id: "PTP", pipeline: "pilz" },
+        { id: "CIRC", pipeline: "pilz", unavailable: "Requires an auxiliary waypoint" }],
+    }] }));
+    await act(() => editor.actionHandler({ action: "update", payload: { path: ["moveit", "robot"], input: "select", value: "1" } }));
+    const fields = () => editor.nodes.planning?.fields;
+    expect(fields()?.planner).toMatchObject({ options: expect.arrayContaining([
+      { label: "Default · PTP", value: "" },
+      expect.objectContaining({ label: "pilz · LIN", disabled: false }),
+      expect.objectContaining({ label: "pilz · CIRC · Requires an auxiliary waypoint", disabled: true }),
+    ]) });
+    expect(fields()?.velocity?.value).toBe(10);
+    expect(fields()?.acceleration?.value).toBe(10);
+    await scale("velocity", 25);
+    await scale("acceleration", 4);
+    await scale("acceleration", 0);
+    expect(fields()?.velocity?.value).toBe(25);
+    expect(fields()?.acceleration?.value).toBe(4);
+    await act(() => updateMotion({ canPlan: true, hasPlan: true, duration: 3, elapsed: 1,
+      playing: true, execution: { busy: false, canExecute: true, canStop: false, canDismiss: false,
+        node: undefined, message: undefined, unavailable: undefined } }));
+    expect(host.querySelector("output")?.textContent).toBe("1.0 / 3.0 s");
+    const button = (text: string) => Array.from(host.querySelectorAll("button")).find((button) => button.textContent === text)!;
+    button("Pause preview").click();
+    expect(command).toHaveBeenLastCalledWith("play");
+    button("Execute").click();
+    expect(command).toHaveBeenLastCalledWith("execute");
+    expect(button("Stop").disabled).toBe(true);
+  } finally {
+    await act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
 
 it("selects a late MoveIt server, maps ambiguous models, and clears obsolete groups, links and instances", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

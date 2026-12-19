@@ -6,15 +6,27 @@ export type MoveItEndpoints = {
   namespace: string;
   ik?: Service;
   plan?: Service;
+  queryPlanners?: Service;
   execution?: string;
+  action?: ExecutionEndpoints;
   parameters?: Service;
   urdf?: Channel;
   srdf?: Channel;
   jointStates?: Channel;
 };
 
+export type ExecutionEndpoints = {
+  base: string;
+  sendGoal: Service;
+  getResult: Service;
+  feedback: Channel;
+  status: Channel;
+  stopTopic?: string;
+};
+
 const IK = "moveit_msgs/srv/GetPositionIK";
 const PLAN = "moveit_msgs/srv/GetMotionPlan";
+const QUERY_PLANNERS = "moveit_msgs/srv/QueryPlannerInterfaces";
 const EXECUTE = "moveit_msgs/action/ExecuteTrajectory";
 const MOVE = "moveit_msgs/action/MoveGroup";
 
@@ -32,7 +44,7 @@ export function discoverMoveIt(state: BridgeState): MoveItEndpoints[] {
   for (const service of state.services) {
     const { type, name } = service;
     const action = name.match(/^(.+)\/_action\/(send_goal|get_result|cancel_goal)$/);
-    if (type !== IK && type !== PLAN && type !== "rcl_interfaces/srv/GetParameters" &&
+    if (type !== IK && type !== PLAN && type !== QUERY_PLANNERS && type !== "rcl_interfaces/srv/GetParameters" &&
         !(action && (type.startsWith(EXECUTE + "_") || type.startsWith(MOVE + "_") ||
           type === "action_msgs/srv/CancelGoal"))) continue;
     const providers = state.serviceProviders?.get(name);
@@ -66,18 +78,27 @@ export function discoverMoveIt(state: BridgeState): MoveItEndpoints[] {
     const actionTopic = (name: string, type: string) => {
       const channel = topic(state, name, type);
       const publishers = state.publishedTopics?.get(name);
-      return (!publishers || (publishers.length === 1 && publishers[0] === node)) &&
-        channel?.encoding === "cdr" && (!channel.schemaEncoding || channel.schemaEncoding === "ros2msg");
+      if ((!publishers || (publishers.length === 1 && publishers[0] === node)) &&
+          channel?.encoding === "cdr" && (!channel.schemaEncoding || channel.schemaEncoding === "ros2msg")) return channel;
     };
     const goal = find(EXECUTE + "_SendGoal");
     const base = goal?.name.match(/^(.+)\/_action\/send_goal$/)?.[1];
-    const execution = base && state.includeHidden !== false &&
-      find(EXECUTE + "_GetResult", base + "/_action/get_result") &&
-      find("action_msgs/srv/CancelGoal", base + "/_action/cancel_goal") &&
-      actionTopic(base + "/_action/feedback", EXECUTE + "_FeedbackMessage") &&
-      actionTopic(base + "/_action/status", "action_msgs/msg/GoalStatusArray") ? base : undefined;
+    let action: ExecutionEndpoints | undefined;
+    if (goal && base && state.includeHidden !== false) {
+      const getResult = find(EXECUTE + "_GetResult", base + "/_action/get_result");
+      const feedback = actionTopic(base + "/_action/feedback", EXECUTE + "_FeedbackMessage");
+      const status = actionTopic(base + "/_action/status", "action_msgs/msg/GoalStatusArray");
+      const stopTopic = namespace + "/trajectory_execution_event";
+      const subscribers = state.subscribedTopics?.get(stopTopic);
+      if (getResult && feedback && status) {
+        action = { base, sendGoal: goal, getResult, feedback, status,
+          stopTopic: state.info?.capabilities.includes("clientPublish") &&
+            subscribers?.length === 1 && subscribers[0] === node ? stopTopic : undefined };
+      }
+    }
     result.push({
-      node, namespace, ik: find(IK), plan: find(PLAN), execution,
+      node, namespace, ik: find(IK), plan: find(PLAN), queryPlanners: find(QUERY_PLANNERS),
+      execution: action?.base, action,
       parameters: find("rcl_interfaces/srv/GetParameters", node + "/get_parameters"),
       urdf: topic(state, namespace + "/robot_description", "std_msgs/msg/String"),
       srdf: topic(state, namespace + "/robot_description_semantic", "std_msgs/msg/String"),

@@ -104,7 +104,7 @@ export function moveItSettings(instances: MoveItReport[], selection: Selection):
             waitingForJoints ? "Execution · Waiting for joints" : "Execution · Action available",
           icon: !instance.execution ? "Clear" : waitingForJoints ? "Clock" : "Check",
           help: instance.execution ? instance.execution + " endpoints are advertised. Controller health is not checked." :
-            "Requires all five ExecuteTrajectory endpoints and include_hidden on the bridge.",
+            "Requires send_goal, get_result, feedback and status, with include_hidden on the bridge.",
         },
       },
     },

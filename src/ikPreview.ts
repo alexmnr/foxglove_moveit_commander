@@ -3,18 +3,23 @@ import type { URDFJoint, URDFRobot } from "urdf-loader";
 
 export const ACCEPTED_COLOR = 0x35d8c5;
 const tint = { color: ACCEPTED_COLOR, opacity: 0.5, transparent: true, depthWrite: false };
+export const PLANNED_COLOR = 0xf4ac52;
 
 export class IkPreview {
   readonly robot: URDFRobot;
-  private readonly surface = new MeshStandardMaterial({ ...tint, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
-  private readonly line = new LineBasicMaterial(tint);
-  private readonly points = new PointsMaterial(tint);
+  private readonly surface: MeshStandardMaterial;
+  private readonly line: LineBasicMaterial;
+  private readonly points: PointsMaterial;
   private readonly measured: [URDFJoint, URDFJoint][] = [];
   private positions?: ReadonlyMap<string, number>;
 
-  constructor(private live: URDFRobot, joints: ReadonlyMap<string, number>, scene: Object3D) {
+  constructor(private live: URDFRobot, joints: ReadonlyMap<string, number>, scene: Object3D, color = ACCEPTED_COLOR) {
+    const style = { ...tint, color };
+    this.surface = new MeshStandardMaterial({ ...style, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
+    this.line = new LineBasicMaterial(style);
+    this.points = new PointsMaterial(style);
     this.robot = live.clone();
-    const driven = new Set(Object.values(this.robot.joints).filter((joint) => joints.has(joint.name)));
+    const driven = new Set(Object.values(this.robot.joints).filter((joint) => joints.has(joint.name) && !("mimicJoint" in joint)));
     for (const joint of driven) {
       for (const mimic of joint.mimicJoints) driven.add(mimic);
     }
@@ -46,7 +51,10 @@ export class IkPreview {
     }
     if (positions === this.positions) return;
     this.positions = positions;
-    for (const [name, value] of positions) this.robot.setJointValue(name, value);
+    for (const [name, value] of positions) {
+      const joint = this.robot.joints[name];
+      if (joint && !("mimicJoint" in joint)) joint.setJointValue(value);
+    }
   }
 
   dispose() {
