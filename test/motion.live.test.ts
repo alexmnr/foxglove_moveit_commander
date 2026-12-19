@@ -55,8 +55,8 @@ async function exercise(url: string, namespaces: string[], pilz: boolean) {
           expect(measured()).toBeDefined();
         }, wait);
         planning.update({ serviceId: liveArm()!.plan!.id, binding: {}, revision: 0,
-          group: group.name, joints: group.joints, continuous: new Set(), link: group.tip,
-          frame: root, pose, options, current: () => true, measured });
+          group: group.name, joints: group.joints, continuous: new Set(),
+          goal: { type: "pose", link: group.tip, frame: root, pose }, options, current: () => true, measured });
         await planning.request();
         return planning.plan;
       };

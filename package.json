@@ -3,7 +3,7 @@
   "displayName": "moveit_commander",
   "description": "Plan, preview and execute MoveIt motion for live ROS 2 robots in Foxglove",
   "publisher": "Alexander Minor",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "license": "BSD-3-Clause",
   "main": "./dist/extension.js",
   "files": [

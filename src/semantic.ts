@@ -13,14 +13,32 @@ function robot(xml: string, kind: string) {
 export type PlanningGroup = {
   name: string;
   joints: string[];
+  positionJoints?: PositionJoint[];
   tip: string;
   links: string[];
 };
 
 export type RobotShape = { name: string; links: string[]; joints: string[] };
-export type SemanticRobot = RobotShape & { root: string; groups: PlanningGroup[] };
+export type SemanticRobot = RobotShape & { root: string; groups: PlanningGroup[]; continuous: Set<string> };
 
-type Joint = { name: string; parent: string; child: string; fixed: boolean; mimic: boolean };
+export type PositionJoint = {
+  name: string;
+  type: "revolute" | "continuous" | "prismatic";
+  lower?: number;
+  upper?: number;
+};
+
+type Joint = { name: string; parent: string; child: string; fixed: boolean; mimic: boolean; position?: PositionJoint };
+
+function positionJoint(name: string, element: Element): PositionJoint | undefined {
+  const type = element.getAttribute("type");
+  if (type === "continuous") return { name, type };
+  if (type !== "revolute" && type !== "prismatic") return undefined;
+  const limit = children(element, "limit")[0];
+  const lower = Number(limit?.getAttribute("lower") ?? NaN);
+  const upper = Number(limit?.getAttribute("upper") ?? NaN);
+  return { name, type, lower: Number.isFinite(lower) ? lower : undefined, upper: Number.isFinite(upper) ? upper : undefined };
+}
 
 export function parseDescriptions(urdf: string, srdf: string): SemanticRobot {
   const structure = robot(urdf, "URDF");
@@ -31,12 +49,14 @@ export function parseDescriptions(urdf: string, srdf: string): SemanticRobot {
   const upstream = new Map<string, Joint>();
   const fixed = new Map<string, string[]>();
   for (const element of children(structure, "joint")) {
+    const jointName = element.getAttribute("name")!;
     const joint: Joint = {
-      name: element.getAttribute("name")!,
+      name: jointName,
       parent: children(element, "parent")[0]?.getAttribute("link") ?? "",
       child: children(element, "child")[0]?.getAttribute("link") ?? "",
       fixed: element.getAttribute("type") === "fixed",
       mimic: children(element, "mimic").length > 0,
+      position: positionJoint(jointName, element),
     };
     const { parent, child } = joint;
     if (!joint.name || !links.has(parent) || !links.has(child) || upstream.has(child) || joints.has(joint.name)) {
@@ -117,13 +137,16 @@ export function parseDescriptions(urdf: string, srdf: string): SemanticRobot {
     const tip = [...tips].find((link) => targets.has(link)) ?? configured?.getAttribute("parent_link") ??
       targets.values().next().value;
     if (!tip) continue;
+    const positionJoints = active.flatMap((joint) => joint.position ? [joint.position] : []);
     groups.push({ name: groupName, joints: active.map((joint) => joint.name), tip,
+      positionJoints: positionJoints.length === active.length ? positionJoints : undefined,
       links: [tip, ...[...targets].filter((link) => link !== tip).sort()] });
   }
   if (!groups.length) throw new Error("No usable SRDF groups for this URDF");
   const roots = [...links].filter((link) => !upstream.has(link));
   if (roots.length !== 1) throw new Error("Expected one URDF root link");
-  return { name, root: roots[0]!, links: [...links], joints: [...joints.keys()], groups };
+  const continuous = new Set([...joints.values()].filter((joint) => joint.position?.type === "continuous").map((joint) => joint.name));
+  return { name, root: roots[0]!, links: [...links], joints: [...joints.keys()], groups, continuous };
 }
 
 export type VisualModel = RobotShape & { source: string };

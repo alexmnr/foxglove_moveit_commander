@@ -1,5 +1,6 @@
 import { Euler, MathUtils, Matrix4, Vector3 } from "three";
-import { samePose, type IkStatus } from "./ik";
+import { samePose, type GoalStatus } from "./ik";
+import type { PositionJoint } from "./semantic";
 
 type Triple = [number, number, number];
 export type Coordinates = { xyz: Triple; rpy: Triple };
@@ -30,10 +31,21 @@ function triple(value: unknown): value is Triple {
   return Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
 }
 
+export function jointDisplayValue(joint: PositionJoint, value: number | undefined) {
+  return value === undefined || joint.type === "prismatic" ? value : MathUtils.radToDeg(value);
+}
+
+export function outsideJointLimits(joint: PositionJoint, value: number | undefined) {
+  // Allow round-off when a user enters a limit converted from radians.
+  return value !== undefined && (value < (joint.lower ?? -Infinity) - 1e-9 || value > (joint.upper ?? Infinity) + 1e-9);
+}
+
 // One session per MoveIt instance, group, link, model and display frame.
 // Only initialization and explicit resets sample the moving link. The goal
 // stays independent of TF and never writes to the measured URDF.
 export class GoalSession {
+  mode: "pose" | "joints" = "pose";
+  jointPositions?: ReadonlyMap<string, number>;
   axes: "display" | "tool" = "tool";
   translationSnap = 0;
   rotationSnap = 0;
@@ -46,7 +58,7 @@ export class GoalSession {
   values?: Coordinates;
   revision = 0;
   epoch = 0;
-  validation?: IkStatus;
+  validation?: GoalStatus;
   private linkToTcp?: Matrix4;
   private references = new Map<string, Matrix4>();
   private displayFromReference?: Matrix4 = identity;
@@ -74,6 +86,7 @@ export class GoalSession {
   }
 
   observe({ current, descendants, references, issue }: Measurement) {
+    if (this.mode !== "pose") return;
     const frames = [...descendants.keys()].sort();
     const offset = this.tcp === "link" ? identity :
       this.tcp === "offset" ? poseMatrix(this.offset) : descendants.get(this.tcp.slice(3));
@@ -104,30 +117,56 @@ export class GoalSession {
     }
   }
 
+  setMode(mode: "pose" | "joints") {
+    if (this.mode === mode) return;
+    this.mode = mode;
+    this.issue = undefined;
+    this.reset();
+  }
+
+  observeJoints(measured?: ReadonlyMap<string, number>) {
+    if (this.mode !== "joints" || this.jointPositions || !measured) return;
+    this.jointPositions = new Map(measured);
+    this.revision++;
+    this.changed();
+  }
+
+  editJoint(joint: PositionJoint, value: unknown) {
+    if (this.mode !== "joints" || !this.jointPositions?.has(joint.name) ||
+        typeof value !== "number" || !Number.isFinite(value)) return;
+    const position = joint.type === "prismatic" ? value : MathUtils.degToRad(value);
+    if (position === this.jointPositions.get(joint.name)) return;
+    this.jointPositions = new Map(this.jointPositions).set(joint.name, position);
+    this.revision++;
+    this.changed();
+  }
+
   reset() {
     this.epoch++;
     this.revision++;
     this.validation = undefined;
     this.linkToTcp = undefined;
     this.pose = this.values = undefined;
+    this.jointPositions = undefined;
     this.changed();
   }
 
   setPose(pose: Matrix4, values = this.readPose(pose)) {
-    if (!pose.elements.every(Number.isFinite)) return;
+    if (this.mode !== "pose" || !pose.elements.every(Number.isFinite)) return;
     if (!this.pose || !samePose(this.pose, pose)) this.revision++;
     this.pose = pose;
     this.values = values;
     this.changed();
   }
 
-  reportValidation(status: IkStatus) {
+  reportValidation(status: GoalStatus) {
     if (this.validation?.message === status.message && this.validation.state === status.state) return;
     this.validation = status;
     this.changed();
   }
 
   edit(field: string, value: unknown) {
+    if (this.mode !== "pose") return;
     if (field === "tcp" && typeof value === "string" && value !== this.tcp &&
         (value === "link" || value === "offset" || this.frames.some((name) => "tf:" + name === value))) {
       this.tcp = value;

@@ -1,7 +1,42 @@
-import type { SettingsTreeChildren, SettingsTreeNode } from "@foxglove/extension";
-import type { GoalSession } from "./goal";
+import type { SettingsTreeChildren, SettingsTreeFields, SettingsTreeNode } from "@foxglove/extension";
+import { jointDisplayValue, outsideJointLimits, type GoalSession } from "./goal";
+import type { PositionJoint } from "./semantic";
 
-export function goalSettings(goal: GoalSession): SettingsTreeNode {
+export function goalSettings(goal: GoalSession, joints?: readonly PositionJoint[]): SettingsTreeNode {
+  const jointMode = goal.mode === "joints";
+  const reset = jointMode ? "Reset to current joint positions" : "Reset goal to current pose";
+  const base: SettingsTreeNode = {
+    label: "Goal", defaultExpansionState: "expanded",
+    actions: [{ type: "action", id: "reset-goal", label: reset, display: "inline", icon: "Cached",
+      tooltip: reset, disabled: jointMode ? !goal.jointPositions : !goal.pose }],
+  };
+  const target: SettingsTreeFields = {
+    target: { label: "Goal type", input: "toggle", value: goal.mode, options: [
+      { label: "TCP pose", value: "pose" }, { label: "Joint positions", value: "joints" },
+    ], disabled: !joints?.length, help: joints?.length ? undefined : "Joint goals require a group with single-axis joints." },
+  };
+  if (jointMode) {
+    const fields: SettingsTreeFields = {};
+    for (const joint of joints ?? []) {
+      const angular = joint.type !== "prismatic";
+      const value = goal.jointPositions?.get(joint.name);
+      const lower = jointDisplayValue(joint, joint.lower);
+      const upper = jointDisplayValue(joint, joint.upper);
+      const limits = lower !== undefined && upper !== undefined ?
+        `URDF limits ${Number(lower.toFixed(4))} to ${Number(upper.toFixed(4))} ${angular ? "°" : "m"}` : undefined;
+      fields[joint.name] = {
+        label: joint.name + (angular ? " (°)" : " (m)"), input: "number",
+        value: jointDisplayValue(joint, value), step: angular ? 1 : 0.001, precision: angular ? 4 : 6,
+        disabled: value === undefined, help: limits,
+        error: outsideJointLimits(joint, value) ? "Outside the joint limits" : undefined,
+      };
+    }
+    return { ...base, fields: target, children: {
+      joints: { label: "Joint positions", defaultExpansionState: "expanded", fields,
+        warning: goal.jointPositions ? undefined : "Waiting for current joint positions" },
+    } };
+  }
+
   const xyz = { input: "vec3", labels: ["X", "Y", "Z"] as [string, string, string], precision: 6, step: 0.001 } as const;
   const rpy = { input: "vec3", labels: ["R", "P", "Y"] as [string, string, string], precision: 4, step: 1 } as const;
   const referenceWarning = !goal.referenceAvailable ? "Waiting for TF to " + goal.reference : undefined;
@@ -44,8 +79,9 @@ export function goalSettings(goal: GoalSession): SettingsTreeNode {
     };
   }
   return {
-    label: "Goal", defaultExpansionState: "expanded", children, warning: goal.issue,
+    ...base, children, warning: goal.issue,
     fields: {
+      ...target,
       axes: { label: "Gizmo axes", input: "toggle", value: goal.axes, options: [
         { label: "Display", value: "display" }, { label: "Tool", value: "tool" },
       ] },
@@ -56,7 +92,5 @@ export function goalSettings(goal: GoalSession): SettingsTreeNode {
           ? [{ label: goal.tcp.slice(3) + " · unavailable", value: goal.tcp, disabled: true }] : []),
       ], help: "Choose the link, a rigid offset in link coordinates, or a live TF frame under " + goal.tip + "." },
     },
-    actions: [{ type: "action", id: "reset-goal", label: "Reset goal to current pose",
-      display: "inline", icon: "Cached", tooltip: "Reset goal to current pose", disabled: !goal.pose }],
   };
 }

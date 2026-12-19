@@ -19,7 +19,8 @@ const reply = {
 
 it("builds pose constraints from the selected link and measured start with independent scaling", () => {
   const options = { ...DEFAULT_PLANNING, planner: { pipeline: "pilz", id: "LIN" }, acceleration: 42 };
-  const request = planRequest("arm", "tool", "base", new Matrix4().setPosition(1, 2, 3), new Map([["axis", 0.2]]), options);
+  const goal = { type: "pose", link: "tool", frame: "base", pose: new Matrix4().setPosition(1, 2, 3) } as const;
+  const request = planRequest("arm", goal, new Map([["axis", 0.2]]), options);
   expect(request.motion_plan_request).toMatchObject({
     planner_id: "LIN", pipeline_id: "pilz", group_name: "arm",
     max_velocity_scaling_factor: 0.1, max_acceleration_scaling_factor: 0.42,
@@ -29,7 +30,7 @@ it("builds pose constraints from the selected link and measured start with indep
     orientation_constraints: [{ link_name: "tool", header: { frame_id: "base" }, orientation: { x: 0, y: 0, z: 0, w: 1 } }] }],
   });
   for (const velocity of [NaN, -1, 0, 100.1]) {
-    expect(() => planRequest("arm", "tool", "base", new Matrix4(), new Map(), { ...options, velocity })).toThrow(/Scaling/);
+    expect(() => planRequest("arm", goal, new Map(), { ...options, velocity })).toThrow(/Scaling/);
   }
   expect(plannerChoices({ planner_interfaces: [{ pipeline_id: "ompl", planner_ids: ["arm[RRTConnect]", "arm"] },
     { pipeline_id: "pilz", planner_ids: ["PTP", "LIN", "PTP"] }] })).toEqual(expect.arrayContaining([
@@ -55,7 +56,7 @@ it("discards superseded plans, loops and scrubs, and invalidates on measured dri
   let measured: ReadonlyMap<string, number> | undefined = start;
   const target: PlanTarget = {
     serviceId: 1, binding: {}, revision: 0, group: "arm", joints: ["axis"], continuous: new Set(["axis"]),
-    link: "tool", frame: "base", pose: new Matrix4(), options: DEFAULT_PLANNING,
+    goal: { type: "pose", link: "tool", frame: "base", pose: new Matrix4() }, options: DEFAULT_PLANNING,
     current: () => true, measured: () => measured,
   };
   let respond!: (value: unknown) => void;
@@ -95,4 +96,33 @@ it("discards superseded plans, loops and scrubs, and invalidates on measured dri
   expect(planning.message).toContain("starting state changed");
   measured = undefined;
   expect(planning.canPlan).toBe(false);
+});
+
+it("plans from literal joint constraints and refuses a trajectory ending in a different configuration", async () => {
+  const start = new Map([["axis", 0]]);
+  const positions = new Map([["axis", 1]]);
+  const goal = { type: "joints", positions } as const;
+  const options = { ...DEFAULT_PLANNING, planner: { pipeline: "pilz", id: "LIN" } };
+  expect(planRequest("arm", goal, start, options).motion_plan_request.goal_constraints).toEqual([{
+    joint_constraints: [{ joint_name: "axis", position: 1, tolerance_above: 0.001, tolerance_below: 0.001, weight: 1 }],
+  }]);
+  const callService = vi.fn(async () => reply);
+  const planning = new MotionPlanning({ callService }, () => {});
+  const target: PlanTarget = {
+    serviceId: 1, binding: {}, revision: 0, group: "arm", joints: ["axis"], continuous: new Set(["axis"]),
+    goal, options, current: () => true, measured: () => start,
+  };
+  planning.update(target);
+  await planning.request();
+  expect(planning.canExecute).toBe(true);
+
+  planning.update({ ...target, goal: { type: "joints", positions: new Map([["axis", 1.05]]) } });
+  expect(planning.canExecute).toBe(false);
+  await planning.request();
+  expect(planning.plan).toBeUndefined();
+  expect(planning.message).toContain("outside the requested joint tolerance for axis");
+
+  planning.update({ ...target, goal: { type: "joints", positions: new Map([["axis", 1 + 2 * Math.PI]]) } });
+  await planning.request();
+  expect(planning.canExecute).toBe(true);
 });

@@ -180,8 +180,8 @@ class Instance {
       }
       return positions;
     };
-    const { ik, plan, node } = this.endpoints;
-    return { group, root: this.robot.root, serviceId: ik.id, plan, node, seed, measured };
+    const { ik, validity, plan, node } = this.endpoints;
+    return { group, root: this.robot.root, continuous: this.robot.continuous, serviceId: ik.id, validity, plan, node, seed, measured };
   }
 
   private async parameter(name: string, signal: AbortSignal): Promise<string | undefined> {

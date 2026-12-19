@@ -15,6 +15,10 @@ const hiddenError = "Hidden ROS 2 action endpoints are disabled.";
 const enableHiddenCommand = "ros2 run foxglove_bridge foxglove_bridge --ros-args -p include_hidden:=true";
 const PLAYBACK_STEPS = 1000;
 
+function plannerUnavailable(planner: Planner, jointGoal: boolean) {
+  return planner.unavailable ?? (planner.requiresJointGoal && !jointGoal ? "Requires a joint-space goal" : undefined);
+}
+
 export function Panel({ context }: { context: PanelExtensionContext }) {
   const source = useFoxgloveSource(context);
   const [settings, setSettings] = useState(() => readSettings(context.initialState));
@@ -35,15 +39,6 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
     }
     return choices;
   }, [instance, group]);
-  const selectedPlanner = id === planner?.robot ? planners.get(planner?.key ?? "") : undefined;
-  const plannerSelection = plannerKey(selectedPlanner);
-  const fallback = defaultPlanner(instance?.planners ?? [], instance?.defaultPipeline);
-  const effectivePlanner = selectedPlanner ?? fallback;
-  const pipeline = effectivePlanner?.pipeline;
-  const plannerId = effectivePlanner?.id;
-  const planning = useMemo<PlanningOptions>(() => ({
-    ...scaling, planner: pipeline && plannerId !== undefined ? { pipeline, id: plannerId } : undefined,
-  }), [scaling, pipeline, plannerId, plannerSelection]);
   const [motion, setMotion] = useState<MotionReport>();
   const viewport = useRef<ViewportHandle>(null);
   const model = selection.model ?? selectedGroup?.automatic;
@@ -53,6 +48,18 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
   const [revision, refreshGoal] = useReducer((n: number) => n + 1, 0);
   const goal = useMemo(() => link && tip ? new GoalSession(link, frame, refreshGoal, tip) : undefined,
     [id, group, link, tip, model, prefix, frame]);
+  const jointGoal = goal?.mode === "joints";
+  const jointDefinitions = selectedGroup?.positionJoints;
+  const wanted = id === planner?.robot ? planners.get(planner?.key ?? "") : undefined;
+  const selectedPlanner = wanted && !plannerUnavailable(wanted, jointGoal) ? wanted : undefined;
+  const plannerSelection = plannerKey(selectedPlanner);
+  const fallback = defaultPlanner(instance?.planners ?? [], instance?.defaultPipeline);
+  const effectivePlanner = selectedPlanner ?? fallback;
+  const pipeline = effectivePlanner?.pipeline;
+  const plannerId = effectivePlanner?.id;
+  const planning = useMemo<PlanningOptions>(() => ({
+    ...scaling, planner: pipeline && plannerId !== undefined ? { pipeline, id: plannerId } : undefined,
+  }), [scaling, pipeline, plannerId, plannerSelection]);
   const updateReport = useCallback((next: SceneReport) => {
     setReport(next);
     setSelection((current) => selectMoveIt(next.moveit, current));
@@ -97,17 +104,18 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
     context.updatePanelSettingsEditor({
       nodes: {
         moveit: moveItSettings(report.moveit, selection),
-        ...(goal ? { goal: goalSettings(goal) } : {}),
+        ...(goal ? { goal: goalSettings(goal, jointDefinitions) } : {}),
         ...(instance ? { planning: {
           label: "Planning",
           fields: {
             planner: {
               label: "Planner", input: "select", value: plannerSelection,
               options: [{ label: fallback ? "Default · " + fallback.id : "MoveIt default", value: "" },
-                ...[...planners].map(([value, choice]) => ({
-                label: [choice.pipeline, choice.id || "default", choice.unavailable].filter(Boolean).join(" · "),
-                value, disabled: Boolean(choice.unavailable),
-              }))],
+                ...[...planners].map(([value, choice]) => {
+                  const unavailable = plannerUnavailable(choice, jointGoal);
+                  return { label: [choice.pipeline, choice.id || "default", unavailable].filter(Boolean).join(" · "),
+                    value, disabled: Boolean(unavailable) };
+                })],
               warning: instance.plannerIssue,
             },
             velocity: { label: "Velocity (%)", input: "number", value: scaling.velocity, max: 100, step: 1,
@@ -169,11 +177,19 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
         const [section, key, field] = path;
         const text = typeof value === "string" ? value.trim() : "";
         if (section === "goal" && key) {
-          goal?.edit(field ?? key, value);
+          if (key === "target") {
+            if (text === "pose" || (text === "joints" && jointDefinitions?.length)) goal?.setMode(text);
+          } else if (key === "joints") {
+            const joint = jointDefinitions?.find((entry) => entry.name === field);
+            if (joint) goal?.editJoint(joint, value);
+          } else {
+            goal?.edit(field ?? key, value);
+          }
         } else if (section === "moveit") {
           setSelection((current) => selectMoveIt(report.moveit, current, key, text));
         } else if (section === "planning") {
-          if (key === "planner" && (text === "" || (planners.has(text) && !planners.get(text)?.unavailable))) {
+          const choice = planners.get(text);
+          if (key === "planner" && (text === "" || (choice && !plannerUnavailable(choice, jointGoal)))) {
             setPlanner({ robot: id, key: text });
           }
           if ((key === "velocity" || key === "acceleration") && validScale(value)) {
@@ -203,7 +219,8 @@ export function Panel({ context }: { context: PanelExtensionContext }) {
         }
       },
     });
-  }, [context, settings, report, selection, goal, revision, planners, plannerSelection, fallback, scaling, instance, id]);
+  }, [context, settings, report, selection, goal, revision, planners, plannerSelection, fallback, scaling, instance, id,
+    jointGoal, jointDefinitions]);
 
   const execution = motion?.execution;
   return (

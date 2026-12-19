@@ -5,6 +5,7 @@ export type MoveItEndpoints = {
   node: string;
   namespace: string;
   ik?: Service;
+  validity?: Service;
   plan?: Service;
   queryPlanners?: Service;
   execution?: string;
@@ -25,6 +26,7 @@ export type ExecutionEndpoints = {
 };
 
 const IK = "moveit_msgs/srv/GetPositionIK";
+const VALIDITY = "moveit_msgs/srv/GetStateValidity";
 const PLAN = "moveit_msgs/srv/GetMotionPlan";
 const QUERY_PLANNERS = "moveit_msgs/srv/QueryPlannerInterfaces";
 const EXECUTE = "moveit_msgs/action/ExecuteTrajectory";
@@ -44,7 +46,7 @@ export function discoverMoveIt(state: BridgeState): MoveItEndpoints[] {
   for (const service of state.services) {
     const { type, name } = service;
     const action = name.match(/^(.+)\/_action\/(send_goal|get_result|cancel_goal)$/);
-    if (type !== IK && type !== PLAN && type !== QUERY_PLANNERS && type !== "rcl_interfaces/srv/GetParameters" &&
+    if (type !== IK && type !== PLAN && type !== VALIDITY && type !== QUERY_PLANNERS && type !== "rcl_interfaces/srv/GetParameters" &&
         !(action && (type.startsWith(EXECUTE + "_") || type.startsWith(MOVE + "_") ||
           type === "action_msgs/srv/CancelGoal"))) continue;
     const providers = state.serviceProviders?.get(name);
@@ -97,7 +99,7 @@ export function discoverMoveIt(state: BridgeState): MoveItEndpoints[] {
       }
     }
     result.push({
-      node, namespace, ik: find(IK), plan: find(PLAN), queryPlanners: find(QUERY_PLANNERS),
+      node, namespace, ik: find(IK), validity: find(VALIDITY), plan: find(PLAN), queryPlanners: find(QUERY_PLANNERS),
       execution: action?.base, action,
       parameters: find("rcl_interfaces/srv/GetParameters", node + "/get_parameters"),
       urdf: topic(state, namespace + "/robot_description", "std_msgs/msg/String"),

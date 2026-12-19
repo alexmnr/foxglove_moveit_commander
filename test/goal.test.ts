@@ -2,12 +2,43 @@ import { Euler, Matrix4, Vector3 } from "three";
 import { expect, it, vi } from "vitest";
 import { GoalSession, poseMatrix } from "../src/goal";
 import { goalSettings } from "../src/goalSettings";
+import type { PositionJoint } from "../src/semantic";
 import { TransformTree } from "../src/transforms";
 
 function expectPose(actual: Matrix4 | undefined, expected: Matrix4) {
   expect(actual).toBeDefined();
   expected.elements.forEach((value, i) => expect(actual!.elements[i]).toBeCloseTo(value, 10));
 }
+
+it("edits measured joint targets in degrees or meters and keeps position goals independent of the TCP", () => {
+  const goal = new GoalSession("tip", "world", vi.fn());
+  const hinge: PositionJoint = { name: "hinge", type: "revolute", lower: -Math.PI / 2, upper: Math.PI / 2 };
+  const slide: PositionJoint = { name: "slide", type: "prismatic", lower: 0, upper: 0.2 };
+  const fields = () => goalSettings(goal, [hinge, slide]).children?.joints?.fields;
+  goal.setPose(new Matrix4().makeTranslation(1, 0, 0));
+  goal.setMode("joints");
+  expect(goal.linkPose).toBeUndefined();
+  expect(fields()?.hinge).toMatchObject({ label: "hinge (°)", disabled: true });
+  const measured = new Map([["hinge", Math.PI / 4], ["slide", 0.1]]);
+  goal.observeJoints(measured);
+  expect(fields()?.hinge?.value).toBeCloseTo(45);
+  expect(fields()?.slide).toMatchObject({ label: "slide (m)", value: 0.1 });
+  goal.editJoint(hinge, -32.5);
+  goal.editJoint(slide, 0.125);
+  goal.editJoint(hinge, NaN);
+  goal.observeJoints(measured);
+  expect(goal.jointPositions?.get("hinge")).toBeCloseTo(-32.5 * Math.PI / 180);
+  expect(goal.jointPositions?.get("slide")).toBe(0.125);
+  expect(measured.get("slide")).toBe(0.1);
+  goal.editJoint(hinge, 95);
+  expect(fields()?.hinge?.error).toBe("Outside the joint limits");
+  goal.reset();
+  goal.observeJoints(measured);
+  expect(fields()?.hinge?.value).toBeCloseTo(45);
+  goal.setMode("pose");
+  expect(goal.jointPositions).toBeUndefined();
+  expect(goalSettings(goal, [hinge, slide]).children?.coordinates).toBeDefined();
+});
 
 it("freezes the goal, resets to new measurements, and preserves exact numeric input independently of snapping", () => {
   const goal = new GoalSession("flange", "world", vi.fn());

@@ -3,7 +3,7 @@ import { Group, Matrix4, Mesh, Vector3 } from "three";
 import { afterEach, expect, it, vi } from "vitest";
 import { BridgeTimeout } from "../src/bridge";
 import { loadRobot } from "../src/assets";
-import { IkValidator, ikResult } from "../src/ik";
+import { GoalValidator, ikResult } from "../src/ik";
 import { IkPreview } from "../src/ikPreview";
 import { MeasuredRobot, TransformTree } from "../src/transforms";
 
@@ -18,7 +18,7 @@ function harness() {
   const callService = vi.fn<(id: number, request: unknown, signal: AbortSignal) => Promise<unknown>>(
     () => new Promise((resolve, reject) => replies.push({ resolve, reject })),
   );
-  const validator = new IkValidator({ callService }, vi.fn());
+  const validator = new GoalValidator({ callService }, vi.fn());
   let revision = 0;
   let drag: object | undefined;
   const target = (x: number, id = 4, seed = () => new Map([["hinge", 0.1]])) => {
@@ -34,6 +34,28 @@ function harness() {
 
 afterEach(() => vi.useRealTimers());
 
+it("checks joint targets directly and drops collision feedback for superseded edits", async () => {
+  const { callService, replies, validator } = harness();
+  const old = new Map([["hinge", 0.1]]);
+  const latest = new Map([["hinge", 0.6]]);
+  validator.update({ serviceId: 8, group, revision: 1, positions: old, current: () => true });
+  validator.update({ serviceId: 8, group, revision: 2, positions: latest, current: () => true });
+  replies[0]!.resolve({ valid: true });
+  await vi.advanceTimersByTimeAsync(120);
+  expect(validator.accepted).toBeUndefined();
+  expect(callService.mock.lastCall).toEqual([8, { group_name: "arm", robot_state: {
+    is_diff: true, joint_state: { name: ["hinge"], position: [0.6] },
+  } }, expect.any(AbortSignal)]);
+  replies[1]!.resolve({ valid: false });
+  await vi.advanceTimersByTimeAsync(120);
+  expect(validator.status).toEqual({ state: "failed", message: "Joint goal is in collision" });
+  validator.update({ serviceId: 8, group, revision: 3, positions: old, current: () => true });
+  replies[2]!.resolve({ valid: true });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(validator.accepted).toEqual({ joints: old });
+  validator.dispose();
+});
+
 it("keeps one collision-aware request in flight and sends only the latest edit with the last accepted seed", async () => {
   const { callService, replies, target, validator } = harness();
   target(1);
@@ -46,7 +68,7 @@ it("keeps one collision-aware request in flight and sends only the latest edit w
   replies[0]!.resolve(solved(0.25));
   await vi.advanceTimersByTimeAsync(0);
   const accepted = validator.accepted;
-  expect(accepted?.tcpPose.elements[12]).toBe(1.1);
+  expect(accepted?.tcpPose?.elements[12]).toBe(1.1);
   expect(validator.status?.state).toBe("valid");
 
   target(2);
@@ -69,7 +91,7 @@ it("keeps one collision-aware request in flight and sends only the latest edit w
   replies[2]!.resolve(solved(0.75));
   await vi.advanceTimersByTimeAsync(0);
   expect(validator.accepted?.joints).toEqual(new Map([["hinge", 0.75]]));
-  expect(validator.accepted?.tcpPose.elements[12]).toBe(4.1);
+  expect(validator.accepted?.tcpPose?.elements[12]).toBe(4.1);
   validator.dispose();
 });
 
@@ -122,7 +144,7 @@ it("advances the preview during continuous dragging while validation stays pendi
   replies[0]!.resolve(solved(0.4));
   await vi.advanceTimersByTimeAsync(120);
   const sample = validator.accepted;
-  expect(sample?.tcpPose.elements[12]).toBe(1.1);
+  expect(sample?.tcpPose?.elements[12]).toBe(1.1);
   expect(validator.status?.state).toBe("pending");
   expect(callService.mock.lastCall?.[1]).toEqual({ ik_request: expect.objectContaining({
     robot_state: { is_diff: true, joint_state: { name: ["hinge"], position: [0.4] } },
@@ -137,7 +159,7 @@ it("advances the preview during continuous dragging while validation stays pendi
   endDrag();
   replies[2]!.resolve(solved(0.75));
   await vi.advanceTimersByTimeAsync(0);
-  expect(validator.accepted?.tcpPose.elements[12]).toBe(3.1);
+  expect(validator.accepted?.tcpPose?.elements[12]).toBe(3.1);
   expect(validator.status?.state).toBe("valid");
 });
 
@@ -159,7 +181,7 @@ it("discards old drag samples, including replies superseded before release or a 
   expect(validator.status?.state).toBe("pending");
   replies[2]!.resolve(solved(0.6));
   await vi.advanceTimersByTimeAsync(120);
-  expect(validator.accepted?.tcpPose.elements[12]).toBe(3.1);
+  expect(validator.accepted?.tcpPose?.elements[12]).toBe(3.1);
 
   startDrag();
   target(4);

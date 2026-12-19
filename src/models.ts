@@ -3,11 +3,11 @@ import type { Matrix4, Object3D } from "three";
 import type { URDFRobot } from "urdf-loader";
 import { createModelOpacity, disposeObject, loadRobot } from "./assets";
 import { Bridge, errorMessage, topic, type BridgeState } from "./bridge";
-import type { GoalSession, Measurement } from "./goal";
-import { IkValidator } from "./ik";
+import { outsideJointLimits, type GoalSession, type Measurement } from "./goal";
+import { GoalValidator } from "./ik";
 import { IkPreview, PLANNED_COLOR } from "./ikPreview";
 import { MoveItDiscovery, type MoveItReport } from "./moveit";
-import { MotionPlanning, samplePlan, type PlanningOptions } from "./planning";
+import { MotionPlanning, samplePlan, type MotionGoal, type PlanningOptions } from "./planning";
 import type { PlanningGroup, VisualModel } from "./semantic";
 import { DEFAULT_FRAME, type Model, type Settings } from "./settings";
 import { frameName, MeasuredRobot, TransformTree, type Transform } from "./transforms";
@@ -169,11 +169,11 @@ const TF_TOPICS = ["/tf", "/tf_static"] as const;
 
 export class LiveModels {
   private moveit: MoveItDiscovery;
-  private ik: IkValidator;
+  private validator: GoalValidator;
   readonly motion: MotionPlanning;
   private preview?: IkPreview;
   private planPreview?: IkPreview;
-  private binding?: { goal: GoalSession; epoch: number; group: PlanningGroup; robot: URDFRobot; continuous: Set<string> };
+  private binding?: { goal: GoalSession; epoch: number; group: PlanningGroup; robot?: URDFRobot };
   private descriptions = new Map<string, Description>();
   private tree = new TransformTree();
   private streams: Record<(typeof TF_TOPICS)[number], Stream> = { "/tf": {}, "/tf_static": {} };
@@ -188,7 +188,7 @@ export class LiveModels {
     private report: (value: SceneReport) => void,
   ) {
     this.moveit = new MoveItDiscovery(bridge, render);
-    this.ik = new IkValidator(bridge, render);
+    this.validator = new GoalValidator(bridge, render);
     this.motion = new MotionPlanning(bridge, render);
     this.unsubscribe = bridge.subscribe(() => this.sync(this.settings));
     this.sync(settings);
@@ -222,7 +222,7 @@ export class LiveModels {
     const selected = new Set(settings.models.map((m) => m.source));
     for (const [source, entry] of this.descriptions) {
       if (!selected.has(source) || !connected || entry.binding !== endpoint(state, source)) {
-        if (this.binding && this.binding.robot === entry.model?.robot) this.clearGoal();
+        if (this.binding?.robot && this.binding.robot === entry.model?.robot) this.clearGoal();
         entry.dispose();
         this.descriptions.delete(source);
       }
@@ -278,47 +278,70 @@ export class LiveModels {
 
   updateGoal(goal: GoalSession, source: string | undefined, id: string, name: string,
              activeDrag: () => object | undefined, options: PlanningOptions) {
-    goal.observe(this.measure(source, goal.link, goal.tip));
-    const ik = this.moveit.kinematics(id, name);
-    const robot = source && this.robot(source);
-    const root = robot && ik && robot.links[ik.root];
-    const tcpPose = goal.pose;
-    const linkPose = goal.linkPose;
-    if (!robot || !ik || !root || !tcpPose || !linkPose) {
+    const kinematics = this.moveit.kinematics(id, name);
+    const robot = source ? this.robot(source) : undefined;
+    let target: MotionGoal | undefined;
+    let issue: string | undefined;
+    let invalidJoint: string | undefined;
+    if (goal.mode === "pose") {
+      goal.observe(this.measure(source, goal.link, goal.tip));
+      const root = kinematics && robot?.links[kinematics.root];
+      const linkPose = goal.linkPose;
+      if (root && linkPose) {
+        root.updateWorldMatrix(true, false);
+        target = { type: "pose", link: goal.link, frame: kinematics.root,
+          pose: root.matrixWorld.clone().invert().multiply(linkPose) };
+      } else {
+        issue = goal.issue ?? (kinematics ? "Waiting for IK reference frame " + kinematics.root : "Waiting for MoveIt IK");
+      }
+    } else {
+      if (!goal.jointPositions) goal.observeJoints(kinematics?.seed());
+      const positions = goal.jointPositions;
+      const joints = kinematics?.group.positionJoints;
+      invalidJoint = joints?.find((joint) => outsideJointLimits(joint, positions?.get(joint.name)))?.name;
+      if (positions && joints && !invalidJoint) target = { type: "joints", positions };
+      else issue = invalidJoint ? "Joint goal is outside the limits for " + invalidJoint :
+        joints ? "Waiting for current joint positions" : "Waiting for MoveIt joint definitions";
+    }
+    if (!kinematics || !target) {
       this.clearGoal();
-      const issue = goal.issue ?? (ik ? "Waiting for IK reference frame " + ik.root : "Waiting for MoveIt IK");
-      goal.reportValidation({ state: "waiting", message: issue });
+      goal.reportValidation({ state: invalidJoint ? "failed" : "waiting", message: issue ?? "Waiting for MoveIt" });
       return undefined;
     }
 
     const { epoch, revision } = goal;
-    const { group, serviceId, seed } = ik;
+    const { group, serviceId, seed, validity, continuous, plan: planService, measured } = kinematics;
     if (this.binding?.goal !== goal || this.binding.epoch !== epoch ||
         this.binding.robot !== robot || this.binding.group !== group) {
       this.clearGoal();
-      const continuous = new Set(Object.values(robot.joints).filter((joint) => joint.jointType === "continuous")
-        .map((joint) => joint.name));
-      this.binding = { goal, epoch, group, robot, continuous };
+      this.binding = { goal, epoch, group, robot };
     }
     const binding = this.binding;
-    const drag = activeDrag();
-    const active = () => this.binding === binding && goal.epoch === epoch && this.robot(source) === robot &&
+    const active = () => this.binding === binding && goal.epoch === epoch && (!source || this.robot(source) === robot) &&
       this.moveit.kinematics(id, name)?.group === group;
-    root.updateWorldMatrix(true, false);
-    const pose = root.matrixWorld.clone().invert().multiply(linkPose);
     const current = () => goal.revision === revision && active();
-    this.ik.update({
-      serviceId, group, frame: ik.root, link: goal.link, tcpPose, revision, seed,
-      linkPose: pose, current,
-      previewDuringDrag: drag ? () => activeDrag() === drag && active() : undefined,
-    });
-    this.motion.update(ik.plan ? {
-      serviceId: ik.plan.id, binding, revision, group: group.name, joints: group.joints, continuous: binding.continuous,
-      link: goal.link, frame: ik.root, pose, options, current: () => current() && !activeDrag(), measured: ik.measured,
+    let ready = true;
+    if (target.type === "pose") {
+      const drag = activeDrag();
+      this.validator.update({ serviceId, group, frame: target.frame, link: target.link, tcpPose: goal.pose!,
+        revision, seed, linkPose: target.pose, current,
+        previewDuringDrag: drag ? () => activeDrag() === drag && active() : undefined });
+    } else if (validity) {
+      this.validator.update({ serviceId: validity.id, group, revision, positions: target.positions, current });
+      const status = this.validator.status?.state;
+      ready = status === "valid" || status === "timeout";
+    } else {
+      this.validator.clear();
+      goal.reportValidation({ state: "waiting", message: "Joint goal will be checked during planning" });
+    }
+    if (this.validator.status) goal.reportValidation(this.validator.status);
+    this.motion.update(planService && ready ? {
+      serviceId: planService.id, binding, revision, group: group.name, joints: group.joints, continuous,
+      goal: target, options, current: () => current() && !activeDrag(), measured,
     } : undefined);
     const plan = this.motion.plan;
-    if (plan) {
-      this.motion.tick(performance.now());
+    if (plan) this.motion.tick(performance.now());
+    if (plan && robot) {
       const positions = samplePlan(plan, this.motion.elapsed);
       if (!this.planPreview) this.planPreview = new IkPreview(robot, positions, this.scene, PLANNED_COLOR);
       else this.planPreview.update(positions);
@@ -328,18 +351,20 @@ export class LiveModels {
       this.planPreview?.dispose();
       this.planPreview = undefined;
     }
-    if (this.ik.status) goal.reportValidation(this.ik.status);
-    const accepted = this.ik.accepted;
-    if (accepted && !plan) {
+    const accepted = this.validator.accepted;
+    if (accepted && !plan && robot) {
       if (!this.preview) this.preview = new IkPreview(robot, accepted.joints, this.scene);
       else this.preview.update(accepted.joints);
+    } else {
+      this.preview?.dispose();
+      this.preview = undefined;
     }
     return accepted?.tcpPose;
   }
 
   clearGoal() {
     this.binding = undefined;
-    this.ik.clear();
+    this.validator.clear();
     this.motion.update();
     this.preview?.dispose();
     this.preview = undefined;
@@ -380,7 +405,7 @@ export class LiveModels {
 
   dispose() {
     this.clearGoal();
-    this.ik.dispose();
+    this.validator.dispose();
     this.unsubscribe();
     this.moveit.dispose();
     for (const stream of Object.values(this.streams)) stream.stop?.();

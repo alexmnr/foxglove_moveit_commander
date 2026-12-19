@@ -41,10 +41,12 @@ it("exposes available planners, validates separate scaling, and routes preview a
   try {
     await act(() => root.render(<Panel context={context} />));
     await act(() => update({ ...EMPTY_REPORT, moveit: [{
-      id: "1", node: "/arm/move_group", namespace: "/arm", ik: "/arm/ik", plan: "/arm/plan",
-      groups: [{ name: "arm", tip: "tool", links: ["tool"], joints: ["axis"], sources: [], missingJoints: [] }],
+      id: "1", node: "/arm/move_group", namespace: "/arm", ik: "/arm/ik", plan: "/arm/plan", defaultPipeline: "pilz",
+      groups: [{ name: "arm", tip: "tool", links: ["tool"], joints: ["axis"], sources: [], missingJoints: [],
+        positionJoints: [{ name: "axis", type: "revolute" }] }],
       planners: [{ id: "LIN", pipeline: "pilz" }, { id: "PTP", pipeline: "pilz" },
-        { id: "CIRC", pipeline: "pilz", unavailable: "Requires an auxiliary waypoint" }],
+        { id: "CIRC", pipeline: "pilz", unavailable: "Requires an auxiliary waypoint" },
+        { id: "CHOMP", pipeline: "chomp", requiresJointGoal: true }],
     }] }));
     await act(() => editor.actionHandler({ action: "update", payload: { path: ["moveit", "robot"], input: "select", value: "1" } }));
     const fields = () => editor.nodes.planning?.fields;
@@ -52,7 +54,19 @@ it("exposes available planners, validates separate scaling, and routes preview a
       { label: "Default · PTP", value: "" },
       expect.objectContaining({ label: "pilz · LIN", disabled: false }),
       expect.objectContaining({ label: "pilz · CIRC · Requires an auxiliary waypoint", disabled: true }),
+      expect.objectContaining({ label: "chomp · CHOMP · Requires a joint-space goal", disabled: true }),
     ]) });
+    const target = (value: string) => act(() => editor.actionHandler({
+      action: "update", payload: { path: ["goal", "target"], input: "toggle", value },
+    }));
+    const goalChildren = () => editor.nodes.goal?.children;
+    await target("joints");
+    expect(goalChildren()?.joints?.fields?.axis).toMatchObject({ label: "axis (°)", disabled: true });
+    expect(fields()?.planner).toMatchObject({ options: expect.arrayContaining([
+      expect.objectContaining({ label: "chomp · CHOMP", disabled: false }),
+    ]) });
+    await target("pose");
+    expect(goalChildren()?.coordinates).toBeDefined();
     expect(fields()?.velocity?.value).toBe(10);
     expect(fields()?.acceleration?.value).toBe(10);
     await scale("velocity", 25);
@@ -109,7 +123,7 @@ it("selects a late MoveIt server, maps ambiguous models, and clears obsolete gro
     const goal = () => editor.nodes.goal!;
     const goalChildren = () => goal().children!;
     expect(goal().fields?.tcp?.value).toBe("link");
-    expect(Object.keys(goal().fields!)).toEqual(["axes", "tcp"]);
+    expect(Object.keys(goal().fields!)).toEqual(["target", "axes", "tcp"]);
     expect(Object.keys(goalChildren())).toEqual(["coordinates", "snap"]);
     expect(goalChildren().coordinates?.fields?.xyz?.disabled).toBe(true);
     expect(goal().actions?.[0]).toMatchObject({ label: "Reset goal to current pose", disabled: true });

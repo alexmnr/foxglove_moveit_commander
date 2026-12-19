@@ -1,11 +1,12 @@
 import { Quaternion, Vector3, type Matrix4 } from "three";
 import { errorMessage, type Bridge } from "./bridge";
-import { samePose } from "./ik";
+import { robotState, samePose } from "./ik";
 
-export type Planner = { pipeline: string; id: string; group?: string; unavailable?: string };
+export type Planner = { pipeline: string; id: string; group?: string; unavailable?: string; requiresJointGoal?: boolean };
 export type PlanningOptions = { planner?: Planner; velocity: number; acceleration: number };
 export const DEFAULT_PLANNING: PlanningOptions = { velocity: 10, acceleration: 10 };
 const START_TOLERANCE = 0.01;
+const JOINT_GOAL_TOLERANCE = 0.001;
 const SUCCESS = 1;
 const zeroTime = { sec: 0, nanosec: 0 };
 type Positions = ReadonlyMap<string, number>;
@@ -38,9 +39,9 @@ export function plannerChoices(reply: unknown): Planner[] {
     // and the group in separate fields. A bare group key selects its default.
     for (const name of planner_ids) {
       const qualified = /^([^\[\]]+)\[([^\[\]]+)\]$/.exec(name);
-      const unavailable = plugin === "CHOMP" ? "Requires a joint-space goal" :
-        pilz && name === "CIRC" ? "Requires an auxiliary waypoint" : undefined;
-      const planner = { pipeline, id: qualified?.[2] ?? name, group: qualified?.[1], unavailable };
+      const unavailable = pilz && name === "CIRC" ? "Requires an auxiliary waypoint" : undefined;
+      const planner = { pipeline, id: qualified?.[2] ?? name, group: qualified?.[1], unavailable,
+        requiresJointGoal: plugin === "CHOMP" || undefined };
       if (name) choices.set(JSON.stringify(planner), planner);
     }
     if (!pilz && plugin !== "CHOMP") {
@@ -68,14 +69,32 @@ export function validScale(value: unknown): value is number {
   return typeof value === "number" && value / 100 > 0 && value <= 100;
 }
 
-export function planRequest(group: string, link: string, frame: string, pose: Matrix4, start: Positions,
-                            { planner, velocity, acceleration }: PlanningOptions) {
-  if (!validScale(velocity) || !validScale(acceleration)) throw new Error("Scaling must be greater than 0% and at most 100%");
+type PoseGoal = { type: "pose"; link: string; frame: string; pose: Matrix4 };
+export type MotionGoal = PoseGoal | { type: "joints"; positions: Positions };
+
+function poseConstraints({ link, frame, pose }: PoseGoal) {
   const { x, y, z } = new Vector3().setFromMatrixPosition(pose);
   const q = new Quaternion().setFromRotationMatrix(pose).normalize();
   const orientation = { x: q.x, y: q.y, z: q.z, w: q.w };
   const header = { frame_id: frame, stamp: zeroTime };
   const position = { x, y, z };
+  return {
+    position_constraints: [{ header, link_name: link, weight: 1, constraint_region: {
+      primitives: [{ type: 2, dimensions: [0.001] }], primitive_poses: [{ position, orientation }],
+    } }],
+    orientation_constraints: [{ header, link_name: link, orientation, weight: 1,
+      absolute_x_axis_tolerance: 0.01, absolute_y_axis_tolerance: 0.01, absolute_z_axis_tolerance: 0.01 }],
+  };
+}
+
+export function planRequest(group: string, goal: MotionGoal, start: Positions,
+                            { planner, velocity, acceleration }: PlanningOptions) {
+  if (!validScale(velocity) || !validScale(acceleration)) throw new Error("Scaling must be greater than 0% and at most 100%");
+  const constraints = goal.type === "pose" ? poseConstraints(goal) : {
+    joint_constraints: [...goal.positions].map(([joint_name, position]) => ({
+      joint_name, position, tolerance_above: JOINT_GOAL_TOLERANCE, tolerance_below: JOINT_GOAL_TOLERANCE, weight: 1,
+    })),
+  };
   return { motion_plan_request: {
     group_name: group,
     pipeline_id: planner?.pipeline ?? "",
@@ -84,14 +103,8 @@ export function planRequest(group: string, link: string, frame: string, pose: Ma
     allowed_planning_time: 5,
     max_velocity_scaling_factor: velocity / 100,
     max_acceleration_scaling_factor: acceleration / 100,
-    start_state: { is_diff: true, joint_state: { name: [...start.keys()], position: [...start.values()] } },
-    goal_constraints: [{
-      position_constraints: [{ header, link_name: link, weight: 1, constraint_region: {
-        primitives: [{ type: 2, dimensions: [0.001] }], primitive_poses: [{ position, orientation }],
-      } }],
-      orientation_constraints: [{ header, link_name: link, orientation, weight: 1,
-        absolute_x_axis_tolerance: 0.01, absolute_y_axis_tolerance: 0.01, absolute_z_axis_tolerance: 0.01 }],
-    }],
+    start_state: robotState(start),
+    goal_constraints: [constraints],
   } };
 }
 
@@ -167,26 +180,31 @@ export type PlanTarget = {
   group: string;
   joints: readonly string[];
   continuous: ReadonlySet<string>;
-  link: string;
-  frame: string;
-  pose: Matrix4;
+  goal: MotionGoal;
   options: PlanningOptions;
   current: () => boolean;
   measured: () => Positions | undefined;
 };
 
 function sameTarget(a: PlanTarget, b: PlanTarget) {
+  const goal = a.goal;
+  const next = b.goal;
+  const sameGoal = goal.type === "pose" ? next.type === "pose" && goal.frame === next.frame &&
+    goal.link === next.link && samePose(goal.pose, next.pose) :
+    next.type === "joints" && goal.positions === next.positions;
   return a.binding === b.binding && a.revision === b.revision && a.serviceId === b.serviceId &&
-    a.options === b.options && samePose(a.pose, b.pose);
+    a.options === b.options && sameGoal;
+}
+
+function jointDistance(name: string, actual: number | undefined, wanted: number, continuous: ReadonlySet<string>) {
+  const difference = (actual ?? NaN) - wanted;
+  return Math.abs(continuous.has(name) ? Math.atan2(Math.sin(difference), Math.cos(difference)) : difference);
 }
 
 function atStart(target: PlanTarget, plan: Plan) {
   const measured = target.measured();
-  return measured !== undefined && plan.monitored.every((name) => {
-    const difference = (measured.get(name) ?? NaN) - (plan.start.get(name) ?? NaN);
-    const delta = target.continuous.has(name) ? Math.atan2(Math.sin(difference), Math.cos(difference)) : difference;
-    return Math.abs(delta) <= START_TOLERANCE;
-  });
+  return measured !== undefined && plan.monitored.every((name) =>
+    jointDistance(name, measured.get(name), plan.start.get(name)!, target.continuous) <= START_TOLERANCE);
 }
 
 export class MotionPlanning {
@@ -228,10 +246,19 @@ export class MotionPlanning {
     this.changed();
     try {
       const reply = await this.bridge.callService(target.serviceId,
-        planRequest(target.group, target.link, target.frame, target.pose, start, target.options), pending.signal);
+        planRequest(target.group, target.goal, start, target.options), pending.signal);
       if (pending.signal.aborted || !target.current() || !this.target || !sameTarget(this.target, target)) return;
       const plan = readPlan(reply, target.joints, start.keys());
       if (!atStart(target, plan)) throw new Error("Measured state moved while planning. Plan again.");
+      if (target.goal.type === "joints") {
+        const end = samplePlan(plan, plan.duration);
+        for (const [name, position] of target.goal.positions) {
+          // Cartesian planners such as LIN can reach the same pose using a different IK branch.
+          if (!(jointDistance(name, end.get(name), position, target.continuous) <= JOINT_GOAL_TOLERANCE + 1e-9)) {
+            throw new Error("Trajectory ends outside the requested joint tolerance for " + name);
+          }
+        }
+      }
       this.plan = plan;
       this.message = undefined;
       this.playing = plan.duration > 0;

@@ -25,12 +25,18 @@ const srdf = `<robot name="arm">
 
 it("resolves chain tips, explicit joints, links, end effectors and subgroups without crossing a movable joint", () => {
   const robot = parseDescriptions(urdf, srdf);
-  expect(robot.groups).toEqual([
+  expect(robot.groups).toMatchObject([
     { name: "manipulator", joints: ["shoulder", "rotate"], tip: "flange", links: ["flange", "tool", "wrist"] },
     { name: "hand", joints: ["grip"], tip: "finger", links: ["finger", "other_finger"] },
     { name: "by_name", joints: ["rotate", "shoulder"], tip: "tool", links: ["tool", "flange", "wrist"] },
     { name: "nested", joints: ["shoulder", "rotate"], tip: "flange", links: ["flange", "tool", "wrist"] },
   ]);
+  expect(robot.groups[0]?.positionJoints).toMatchObject([
+    { name: "shoulder", type: "revolute" }, { name: "rotate", type: "continuous" },
+  ]);
+  expect(robot.groups[1]?.positionJoints).toMatchObject([{ name: "grip", type: "prismatic" }]);
+  const bounded = parseDescriptions(urdf.replace('</joint>', '<limit lower="-1.5" upper="2.5"/></joint>'), srdf);
+  expect(bounded.groups[0]?.positionJoints?.[0]).toMatchObject({ lower: -1.5, upper: 2.5 });
 });
 
 it("isolates broken groups and rejects malformed documents, disconnected chains and recursive subgroups", () => {

@@ -50,6 +50,12 @@ MoveIt selections last for the live session. Losing the server or disconnecting 
 
 **TCP** defaults to the selected MoveIt link. Choose **Rigid offset** to reveal **Goal → TCP Offset**, where you can set the TCP position and orientation relative to that link. You can also select a live TF descendant of the planning group tip (`tool0` on UR20 and NEX10). The list includes both static and dynamic TF. For example, when the grinder is attached, its `grinder_tooltip` frame is selectable. When the tool moves back to the tray, its frames are removed from the available TCP choices. If the selected TCP becomes unavailable, the panel clears the goal and lets you choose another TCP. Changing the TCP or its configured offset initializes the goal from the measured pose.
 
+### Joint positions
+
+Set **Goal → Goal type** to **Joint positions**. The new section starts with the selected group's measured positions. Enter angles in degrees and prismatic positions in meters. The circular arrow reloads the current measured positions. Switch back to **TCP pose** to use the gizmo and pose fields again.
+
+The panel flags entries outside the URDF limits and uses MoveIt's state-validity service, when available, to check the goal for collisions and show the teal robot preview. **Plan** sends the entered positions as joint constraints. A plan is only retained if its endpoint matches all requested joints within 0.001 rad or m. Angular differences for continuous joints are evaluated modulo one revolution.
+
 ## Validate and preview a goal
 
 Drag the gizmo or enter a pose under **Goal → Coordinates**. The panel validates the corresponding MoveIt-link pose in the robot's URDF root frame. The editable gizmo follows the requested TCP, and the teal marker and translucent robot show the last accepted IK solution. Joints outside the planning group follow measured TF. Mimic joints driven by the group follow the preview solution.
@@ -62,8 +68,8 @@ IK checks self-collision and objects in the selected MoveIt planning scene. To p
 
 ## Plan and execute
 
-1. Select a robot and group, then edit the end-effector or TCP goal. Under **Planning**, choose a planner and set **Velocity (%)** and **Acceleration (%)** independently. Both default to 10% and accept numbers greater than zero through 100. The panel selects PTP when Pilz is the default pipeline, since Pilz requires a command name. Choose **LIN** for a straight Cartesian move of the selected MoveIt link. CIRC and CHOMP are disabled because this editor sends a single pose goal. CIRC needs an auxiliary waypoint and CHOMP needs a joint-space goal.
-2. Click **Plan**. The request sends fresh measured joint positions and the selected link pose to MoveIt. The amber robot interpolates the returned joint trajectory at its waypoint times. It loops alongside the live robot, and you can pause or scrub through the displayed duration.
+1. Select a robot and group, then edit a TCP pose or joint goal. Under **Planning**, choose a planner and set **Velocity (%)** and **Acceleration (%)** independently. Both default to 10% and accept numbers greater than zero through 100. The panel selects PTP when Pilz is the default pipeline, since Pilz requires a command name. Choose **LIN** for a straight Cartesian path or **PTP** for a joint-space path. CHOMP is available in joint mode. CIRC requires an auxiliary waypoint.
+2. Click **Plan**. The request sends fresh measured joint positions and the selected goal to MoveIt. The amber robot interpolates the returned joint trajectory at its waypoint times. It loops alongside the live robot, and you can pause or scrub through the displayed duration.
 3. Click **Execute** to submit the retained trajectory once. The plan is consumed on submission, and feedback and the result appear beside the controls. Plan again after a goal, robot, group, link, TCP, planner or scaling edit, a reconnect, expired start positions, or measured drift beyond 0.01 rad or m from the returned start.
 4. Click **Stop** during execution. It publishes `stop` to the selected MoveIt instance's `trajectory_execution_event` topic and waits for the action result. Reselect the executing robot if you switched away. The event affects the instance's active trajectory. [MoveIt Jazzy trajectory execution manager](https://github.com/moveit/moveit2/blob/2.12.4/moveit_ros/planning/trajectory_execution_manager/src/trajectory_execution_manager.cpp)
 
@@ -80,6 +86,7 @@ Keep `services` and `connectionGraph` enabled. Discovery uses ROS types and grap
 | IK and planning | `moveit_msgs/srv/GetPositionIK` and `moveit_msgs/srv/GetMotionPlan` with ROS 2 CDR schemas |
 | Planner discovery | `moveit_msgs/srv/QueryPlannerInterfaces` and the MoveIt node's `default_planning_pipeline` parameter |
 | Joint positions | `sensor_msgs/msg/JointState` |
+| Joint goal collision preview | `moveit_msgs/srv/GetStateValidity` |
 | Execution | `moveit_msgs/action/ExecuteTrajectory` with `send_goal`, `get_result`, `feedback` and `status` under the same `_action` path |
 | Stop | A `std_msgs/msg/String` subscription on `trajectory_execution_event` in the selected MoveIt namespace, with the MoveIt node as the sole graph subscriber |
 

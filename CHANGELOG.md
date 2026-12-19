@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.0
+
+- Add joint-position goals in degrees for rotary joints and meters for prismatic joints. Check bounds and collisions, preview the requested configuration, and verify the final trajectory waypoint against the requested joints.
+
 ## 0.6.0
 
 - Discover MoveIt planners, including Pilz PTP and LIN, and plan six-axis goals with independent velocity and acceleration scaling.
