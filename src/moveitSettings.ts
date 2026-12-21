@@ -3,6 +3,8 @@ import type { MoveItReport } from "./moveit";
 
 export type Selection = { id?: string; group?: string; link?: string; model?: string };
 
+const NO_ROBOT = "none";
+
 function unavailable(instance: MoveItReport) {
   if (!instance.ik || !instance.plan) {
     return [!instance.ik && "IK", !instance.plan && "planning"].filter(Boolean).join(" and ") + " unavailable";
@@ -16,6 +18,7 @@ function unavailable(instance: MoveItReport) {
 // namespace must not silently take over the active selection.
 export function selectMoveIt(instances: MoveItReport[], selection: Selection, field?: string, value?: string): Selection {
   const id = field === "robot" ? value : selection.id;
+  if (id === NO_ROBOT) return {};
   const instance = instances.find((entry) => entry.id === id);
   if (!instance || unavailable(instance)) return {};
   const previous = id === selection.id ? selection : {};
@@ -37,14 +40,15 @@ export function moveItSettings(instances: MoveItReport[], selection: Selection):
     const label = instance.robot && path !== "/" + instance.robot ? instance.robot + " (" + path + ")" : path;
     return { label: reason ? label + " · " + reason : label, value: instance.id, disabled: !!reason };
   });
+  const anyAvailable = choices.some((choice) => !choice.disabled);
   const fields: SettingsTreeFields = {
     robot: {
-      label: "Robot", input: "select", value: selection.id,
+      label: "Robot", input: "select", value: selection.id ?? NO_ROBOT,
       options: [
-        { label: choices.length ? "Choose a robot" : "Waiting for MoveIt", value: undefined, disabled: true },
+        { label: anyAvailable ? "None" : "Waiting for MoveIt", value: NO_ROBOT, disabled: !anyAvailable },
         ...choices,
       ],
-      disabled: !choices.some((choice) => !choice.disabled),
+      disabled: !anyAvailable,
       help: "MoveIt servers with ROS 2 IK and motion planning services. The robot namespace identifies each arm.",
     },
   };

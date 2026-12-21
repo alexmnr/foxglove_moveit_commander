@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1
+
+- Add **None** to the MoveIt robot selector to clear the active robot and its goal.
+
 ## 0.7.0
 
 - Add joint-position goals in degrees for rotary joints and meters for prismatic joints. Check bounds and collisions, preview the requested configuration, and verify the final trajectory waypoint against the requested joints.

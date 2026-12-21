@@ -37,7 +37,7 @@ The viewport uses the latest TF per child frame. Measured transforms take preced
 
 Under **MoveIt → Status**, **Joint state** tracks finite positions for the group's active joints on the namespaced `joint_states` topic or, if absent, `/joint_states`. Positions expire after two seconds without a sample. **IK** and **Planning** indicate interface availability. **Execution** reports the action separately and waits for current joint positions. Hover over a status row or warning icon for details. Goal validation status appears in the viewport.
 
-MoveIt selections last for the live session. Losing the server or disconnecting clears the selection and cancels pending reads. Choose the robot again after it returns. Saved visual models remain in the layout.
+Choose **None** under **MoveIt → Robot** to clear the active robot and its goal. Losing the server or disconnecting clears the selection and cancels pending reads. Choose the robot again after it returns. Saved visual models remain in the layout.
 
 ## Edit a goal
 

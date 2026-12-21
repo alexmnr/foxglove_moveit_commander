@@ -101,6 +101,7 @@ it("selects a late MoveIt server, maps ambiguous models, and clears obsolete gro
   const root = createRoot(document.createElement("div"));
   const fields = () => editor.nodes.moveit!.fields!;
   const status = () => editor.nodes.moveit!.children?.status?.children;
+  const planning = () => editor.nodes.planning;
   const select = (field: string, value: string) => act(() => {
     editor.actionHandler({ action: "update", payload: { path: ["moveit", field], input: "select", value } });
   });
@@ -119,6 +120,9 @@ it("selects a late MoveIt server, maps ambiguous models, and clears obsolete gro
     expect(fields().robot?.disabled).toBe(true);
     await publish(instance);
     expect(fields().robot?.disabled).toBe(false);
+    expect(fields().robot).toMatchObject({
+      value: "none", options: expect.arrayContaining([{ label: "None", value: "none", disabled: false }]),
+    });
     await select("robot", "one");
     const goal = () => editor.nodes.goal!;
     const goalChildren = () => goal().children!;
@@ -154,6 +158,18 @@ it("selects a late MoveIt server, maps ambiguous models, and clears obsolete gro
     expect(goalChildren().offset?.fields?.offsetXYZ?.value).toEqual([0.1, 0, 0]);
     await publish(instance);
     expect(goal().fields?.tcp?.value).toBe("offset");
+    await select("robot", "none");
+    expect(fields().robot?.value).toBe("none");
+    expect(Object.keys(fields())).toEqual(["robot"]);
+    expect(status()).toBeUndefined();
+    expect(goal()).toBeUndefined();
+    expect(planning()).toBeUndefined();
+    await publish(instance);
+    expect(fields().robot?.value).toBe("none");
+    await select("robot", "one");
+    expect(fields().model?.value).toBeUndefined();
+    expect(goal().fields?.tcp?.value).toBe("link");
+    await offset();
     await select("link", "flange");
     expect(fields().link?.value).toBe("flange");
     expect(goal().fields?.tcp?.value).toBe("link");
@@ -175,7 +191,7 @@ it("selects a late MoveIt server, maps ambiguous models, and clears obsolete gro
     expect(status()?.joints?.label).toBe("Joint state · Current");
     await publish({ ...instance, id: "new" });
     expect(goal()).toBeUndefined();
-    expect(fields().robot?.value).toBeUndefined();
+    expect(fields().robot?.value).toBe("none");
     expect(status()).toBeUndefined();
     expect(fields().group).toBeUndefined();
     await select("robot", "new");
