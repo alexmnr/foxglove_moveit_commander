@@ -6,6 +6,8 @@ MoveIt Commander displays live ROS 2 robots and cell geometry in a Three.js view
 
 Run `./install.sh` from this directory inside `ros2_jazzy` to install the version in `package.json` directly into Foxglove Desktop. The script installs the locked npm dependencies, builds the extension and replaces its previous local version. Use Node.js 24.15+ or 26 in the container. Reopen Foxglove if it is already running.
 
+Run `./uninstall.sh` to remove the local MoveIt Commander installation. It uses Node.js and works without installing npm dependencies. Reopen Foxglove after removal.
+
 To run the checks and build a portable `.foxe` archive, use the following commands in `ros2_jazzy`.
 
 ```sh
@@ -15,7 +17,7 @@ npm test
 npm run package
 ```
 
-For manual installation, open the generated `.foxe` archive in Foxglove Desktop. Connect using **Open connection → Foxglove WebSocket**, then add **MoveIt Commander** to the layout. See the [Foxglove extension installation docs](https://docs.foxglove.dev/docs/extensions/local-development).
+`npm run package` writes the current archive to `release/moveit_commander-1.0.0.foxe` and removes older MoveIt Commander archives from `release/` after a successful build. For manual installation, open the archive in Foxglove Desktop. Connect using **Open connection → Foxglove WebSocket**, then add **MoveIt Commander** to the layout. See the [Foxglove extension installation docs](https://docs.foxglove.dev/docs/extensions/local-development).
 
 Foxglove lists the extension as `moveit_commander` and identifies it internally as `alexanderminor.moveit_commander`. Layouts saved with an older extension ID still reference that installation. To use the new ID in an existing layout, add a new MoveIt Commander panel from the renamed extension and copy over the settings you want to keep.
 

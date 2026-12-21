@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.0
+
+- Show attached tool geometry with the robot during IK and trajectory previews, including while dragging the goal.
+- Add an uninstall script and keep only the current archive when packaging a release.
+
 ## 0.7.1
 
 - Add **None** to the MoveIt robot selector to clear the active robot and its goal.
