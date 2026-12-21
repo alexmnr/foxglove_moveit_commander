@@ -1,8 +1,6 @@
 # MoveIt Commander for Foxglove
 
-[![UR20 and NEX10 in Foxglove with a translucent MoveIt goal preview](docs/preview.jpg)](docs/preview.mp4)
-
-[Watch the demo (2:03)](docs/preview.mp4)
+https://github.com/user-attachments/assets/479934a4-b3bf-4e0e-abd7-0810e43e0b37
 
 Visualize live ROS 2 robots, cell geometry and attached tools. Set TCP pose or joint goals, check them with MoveIt, and preview and execute trajectories in Foxglove Desktop.
 
