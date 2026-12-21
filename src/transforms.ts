@@ -66,14 +66,33 @@ export class TransformTree {
     return offsets;
   }
 
+  // Walk toward the root to identify what carries a frame and return its relative pose.
+  nearestAncestor<T>(frame: string, ancestors: ReadonlyMap<string, T>, fallback: ReadonlyMap<string, Edge>) {
+    const seen = new Set<string>();
+    const offset = new Matrix4();
+    while (!seen.has(frame)) {
+      const ancestor = ancestors.get(frame);
+      if (ancestor !== undefined) return { ancestor, offset };
+      seen.add(frame);
+      const edge = this.edge(frame, fallback);
+      if (!edge) return undefined;
+      offset.premultiply(edge.matrix);
+      frame = edge.parent;
+    }
+    return undefined;
+  }
+
+  private edge(child: string, fallback: ReadonlyMap<string, Edge>) {
+    return this.dynamic.get(child) ?? this.fixed.get(child) ?? fallback.get(child);
+  }
+
   // Resolve in both directions, including sibling frames. Never borrow an
   // origin from another disconnected tree or loop indefinitely on invalid TF.
-  resolve(display: string, fallback = new Map<string, Edge>()) {
-    const edge = (child: string) => this.dynamic.get(child) ?? this.fixed.get(child) ?? fallback.get(child);
+  resolve(display: string, fallback: ReadonlyMap<string, Edge> = new Map()) {
     const poses = new Map<string, Matrix4>([[display, new Matrix4()]]);
     let frame = display;
     while (true) {
-      const next = edge(frame);
+      const next = this.edge(frame, fallback);
       if (!next || poses.has(next.parent)) {
         break;
       }
@@ -83,7 +102,7 @@ export class TransformTree {
     return (name: string): Matrix4 | undefined => {
       const path = new Map<string, Matrix4>();
       while (!poses.has(name)) {
-        const next = edge(name);
+        const next = this.edge(name, fallback);
         if (!next || path.has(name)) {
           return undefined;
         }
@@ -102,6 +121,7 @@ export class TransformTree {
 
 export class MeasuredRobot {
   private readonly joints: { joint: URDFJoint; parent: string; child: string; origin: Matrix4 }[];
+  private fixed?: { prefix: string; edges: ReadonlyMap<string, Edge> };
 
   constructor(readonly robot: URDFRobot) {
     robot.matrixAutoUpdate = false;
@@ -112,17 +132,23 @@ export class MeasuredRobot {
     });
   }
 
-  place(tree: TransformTree, display: string, prefix: string): string[] {
-    const name = (link: string) => frameName(prefix + link);
+  fixedTransforms(prefix: string) {
+    if (this.fixed?.prefix === prefix) return this.fixed.edges;
     // Some scene descriptions use fixed joints as placeholders for dynamic
     // tools. Use their authored origins only where TF supplies no child edge.
-    const fixed = new Map<string, Edge>();
+    const edges = new Map<string, Edge>();
     for (const { joint, parent, child, origin } of this.joints) {
       if (joint.jointType === "fixed") {
-        fixed.set(name(child), { parent: name(parent), matrix: origin });
+        edges.set(frameName(prefix + child), { parent: frameName(prefix + parent), matrix: origin });
       }
     }
-    const pose = tree.resolve(display, fixed);
+    this.fixed = { prefix, edges };
+    return edges;
+  }
+
+  place(tree: TransformTree, display: string, prefix: string): string[] {
+    const name = (link: string) => frameName(prefix + link);
+    const pose = tree.resolve(display, this.fixedTransforms(prefix));
     const root = name(this.robot.name);
     const base = pose(root);
     this.robot.visible = !!base;

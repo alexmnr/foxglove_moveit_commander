@@ -359,6 +359,15 @@ export class LiveModels {
       this.preview?.dispose();
       this.preview = undefined;
     }
+    const preview = this.planPreview ?? this.preview;
+    if (preview && source) {
+      const robotPrefix = this.settings.models.find((entry) => entry.source === source)?.prefix ?? "";
+      const externalModels = this.settings.models.flatMap(({ source: external, prefix }) => {
+        const model = this.descriptions.get(external)?.model;
+        return external !== source && model ? [{ model, prefix }] : [];
+      });
+      preview.updateAttachments(this.tree, robotPrefix, externalModels);
+    }
     return accepted?.tcpPose;
   }
 

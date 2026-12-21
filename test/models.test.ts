@@ -5,7 +5,11 @@ import { BinaryOpcode } from "@foxglove/ws-protocol";
 import { Mesh, MeshStandardMaterial, Scene, Vector3 } from "three";
 import { afterEach, expect, it, vi } from "vitest";
 import { createModelOpacity, disposeObject, loadRobot } from "../src/assets";
+import { GoalSession } from "../src/goal";
+import { ACCEPTED_COLOR, PLANNED_COLOR } from "../src/ikPreview";
 import { discoverTopics, LiveModels, type SceneReport } from "../src/models";
+import { MoveItDiscovery } from "../src/moveit";
+import { DEFAULT_PLANNING } from "../src/planning";
 import { connectionUrl, readSettings, VIEW_DEFAULTS } from "../src/settings";
 import { MeasuredRobot, TransformTree } from "../src/transforms";
 import { connect, fixture } from "./socket";
@@ -247,6 +251,139 @@ it("resolves tool0 descendants for a selected flange and updates them when the t
   } finally {
     models.dispose();
     bridge.stop();
+  }
+});
+
+it("previews external visuals on their robot links and updates attachments during paused playback", async () => {
+  const { bridge, socket } = fixture();
+  connect(socket);
+  const external = "/rgt/robot_description";
+  const settings = readSettings({ models: [{ source, prefix: "arm_" }, { source: external, prefix: "cell_" }] });
+  const scene = new Scene();
+  const receive = new Map<string, (message: unknown) => void>();
+  vi.spyOn(bridge, "listen").mockImplementation((stream, handler) => {
+    receive.set(stream.topic, handler);
+    return () => { receive.delete(stream.topic); };
+  });
+  const joints = ["elbow", "wrist"];
+  const positionJoints = joints.map((name) => ({ name, type: "continuous" as const }));
+  const measured = () => new Map(joints.map((name) => [name, 0]));
+  const kinematics = vi.spyOn(MoveItDiscovery.prototype, "kinematics").mockReturnValue({
+    group: { name: "arm", joints, positionJoints, links: ["tip"], tip: "tip" },
+    root: "base", continuous: new Set(joints), node: "/arm/move_group", serviceId: 3,
+    validity: { id: 5, name: "/arm/validity", type: "moveit_msgs/srv/GetStateValidity" },
+    plan: { id: 4, name: "/arm/plan", type: "moveit_msgs/srv/GetMotionPlan" }, seed: measured, measured,
+  });
+  vi.spyOn(bridge, "callService").mockImplementation(async (id) => {
+    if (id === 5) return { valid: true };
+    if (id === 3) return {
+      error_code: { val: 1 }, solution: { joint_state: { name: joints, position: [0, Math.PI / 2] } },
+    };
+    return {
+      motion_plan_response: {
+        error_code: { val: 1 },
+        trajectory_start: { joint_state: { name: joints, position: [0, 0] } },
+        trajectory: { joint_trajectory: { joint_names: joints, points: [
+          { positions: [0, Math.PI], time_from_start: { sec: 2, nanosec: 0 } },
+        ] } },
+      },
+    };
+  });
+  const models = new LiveModels(bridge, settings, scene, vi.fn(), vi.fn());
+  try {
+    socket.receive({ op: "advertise", channels: [
+      channel, { ...channel, id: 9, topic: external },
+      { ...channel, id: 10, topic: "/tf", schemaName: "tf2_msgs/msg/TFMessage" },
+      { ...channel, id: 11, topic: "/tf_static", schemaName: "tf2_msgs/msg/TFMessage" },
+    ] });
+    receive.get(source)!({ data: `<robot name="arm"><link name="base"/><link name="forearm"/><link name="tip"/>
+      <joint name="elbow" type="continuous"><parent link="base"/><child link="forearm"/>
+        <origin xyz="1 0 0"/><axis xyz="0 0 1"/></joint>
+      <joint name="wrist" type="continuous"><parent link="forearm"/><child link="tip"/>
+        <origin xyz="1 0 0"/><axis xyz="0 0 1"/></joint></robot>` });
+    receive.get(external)!({ data: `<robot name="cell"><link name="root"/>
+      <link name="camera">${box}</link><link name="tool">${box}</link><link name="finger">${box}</link>
+      <link name="tray">${box}</link>
+      <joint name="camera" type="fixed"><parent link="root"/><child link="camera"/></joint>
+      <joint name="tool" type="fixed"><parent link="root"/><child link="tool"/></joint>
+      <joint name="finger" type="fixed"><parent link="tool"/><child link="finger"/><origin xyz="0.25 0 0"/></joint>
+      <joint name="tray" type="fixed"><parent link="root"/><child link="tray"/></joint></robot>` });
+    receive.get("/tf_static")!({ transforms: [
+      tf("world", "arm_base", 1), tf("world", "cell_root", 0), tf("arm_base", "cell_tray", 10),
+      tf("arm_forearm", "cell_camera", 0.5), tf("arm_tip", "connector", 0.25),
+    ] });
+    receive.get("/tf")!({ transforms: [
+      tf("arm_base", "arm_forearm", 1), tf("arm_forearm", "arm_tip", 1), tf("connector", "cell_tool", 0.25),
+    ] });
+    await vi.waitFor(() => expect(models.robot(external)).toBeDefined());
+    const goal = new GoalSession("tip", "world", vi.fn());
+    const redraw = () => {
+      models.update();
+      models.updateGoal(goal, source, "/arm", "arm", () => undefined, DEFAULT_PLANNING);
+    };
+    const cell = models.robot(external)!;
+    const meshFor = (link: string) => cell.links[link]!.getObjectByProperty("isMesh", true) as Mesh;
+    const previewMeshes = (link: string) => (scene.getObjectsByProperty("isMesh", true) as Mesh[])
+      .filter((mesh) => mesh.geometry === meshFor(link).geometry && mesh !== meshFor(link));
+    const expectPreview = (link: string, color: number, x: number, y: number) => {
+      const copies = previewMeshes(link);
+      expect(copies).toHaveLength(1);
+      const copy = copies[0]!;
+      expect((copy.material as MeshStandardMaterial).color.getHex()).toBe(color);
+      expect(copy.getWorldPosition(new Vector3()).distanceTo(new Vector3(x, y, 0))).toBeLessThan(1e-8);
+      return copy;
+    };
+    await vi.waitFor(() => {
+      redraw();
+      expect(scene.children).toHaveLength(3);
+    });
+    expectPreview("camera", ACCEPTED_COLOR, 2.5, 0);
+    expectPreview("tool", ACCEPTED_COLOR, 3, 0.5);
+    expectPreview("finger", ACCEPTED_COLOR, 3, 0.75);
+    expect(previewMeshes("tray")).toHaveLength(0);
+    expect(meshFor("tool").getWorldPosition(new Vector3()).x).toBeCloseTo(3.5);
+
+    goal.setMode("joints");
+    goal.observeJoints(measured());
+    goal.editJoint(positionJoints[1]!, 180);
+    await vi.waitFor(() => {
+      redraw();
+      expectPreview("tool", ACCEPTED_COLOR, 2.5, 0);
+    });
+
+    await models.motion.request();
+    const plan = models.motion.plan;
+    expect(plan).toBeDefined();
+    models.motion.seek(1);
+    redraw();
+    const toolCopy = expectPreview("tool", PLANNED_COLOR, 3, 0.5);
+    models.motion.seek(2);
+    redraw();
+    expect(expectPreview("tool", PLANNED_COLOR, 2.5, 0)).toBe(toolCopy);
+
+    const geometryDisposed = vi.fn();
+    toolCopy.geometry.addEventListener("dispose", geometryDisposed);
+    receive.get("/tf")!({ transforms: [tf("cell_tray", "cell_tool", 0)] });
+    redraw();
+    expect(previewMeshes("tool")).toHaveLength(0);
+    expect(previewMeshes("finger")).toHaveLength(0);
+    expectPreview("camera", PLANNED_COLOR, 2.5, 0);
+    expect(meshFor("tool").getWorldPosition(new Vector3()).x).toBeCloseTo(11);
+    expect(geometryDisposed).not.toHaveBeenCalled();
+    expect(models.motion.plan).toBe(plan);
+    expect(models.motion.elapsed).toBe(2);
+
+    receive.get("/tf")!({ transforms: [tf("connector", "cell_tool", 0.25)] });
+    redraw();
+    expectPreview("tool", PLANNED_COLOR, 2.5, 0);
+    models.sync(readSettings({ models: [{ source, prefix: "arm_" }, { source: external, visible: false }] }));
+    redraw();
+    expect(previewMeshes("tool")).toHaveLength(0);
+    expect(previewMeshes("camera")).toHaveLength(0);
+  } finally {
+    models.dispose();
+    bridge.stop();
+    kinematics.mockRestore();
   }
 });
 
